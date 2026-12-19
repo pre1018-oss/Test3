@@ -1,1039 +1,1535 @@
 local Players = game:GetService("Players")
-local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
-local TextChatService = game:GetService("TextChatService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TeleportService = game:GetService("TeleportService")
-local Stats = game:GetService("Stats")
-local Workspace = game:GetService("Workspace")
 
 local player = Players.LocalPlayer
-if not player then return end
+local playerGui = player:WaitForChild("PlayerGui")
 
-local G = (type(getgenv) == "function" and getgenv()) or _G
-local UI = G.ValentineUI
-if not UI or not UI.Refs then
-	warn("[Valentine_Logic] ValentineUI not found. Run UI script first.")
-	return
-end
+local VERSION_TEXT = "Valentine R1.1"
 
-if G.ValentineLogic and G.ValentineLogic.Destroy then
-	pcall(function() G.ValentineLogic.Destroy() end)
-end
+local C_BLACK = Color3.fromRGB(0, 0, 0)
+local C_WHITE = Color3.fromRGB(255, 255, 255)
+local C_PANEL = Color3.fromRGB(28, 28, 30)
+local C_CARD = Color3.fromRGB(44, 44, 46)
+local C_DARK_GRAY = Color3.fromRGB(62, 62, 66)
+local C_LIGHT_GRAY = Color3.fromRGB(185, 185, 192)
+local C_BORDER_LIGHT = Color3.fromRGB(165, 165, 170)
+local C_RED_BTN = Color3.fromRGB(175, 34, 28)
+local C_ORANGE = Color3.fromRGB(255, 159, 10)
+local C_GREEN = Color3.fromRGB(48, 209, 88)
+local C_BLUE = Color3.fromRGB(10, 132, 255)
+local C_TEXT = Color3.fromRGB(242, 242, 247)
+local C_MUTED = Color3.fromRGB(165, 165, 172)
 
-local R = UI.Refs
-local C = UI.Colors
-local L = UI.Layout
+local ANCHOR_RESPAWN_GRACE_SEC = 5.0
+local FAR_SPOT_DIST_THRESHOLD = 50.0
+local SPOT_ARRIVAL_TOLERANCE = 3.5
+local MICRO_DOUBLE_TAP_SEC = 0.32
+local ANTI_TP_SUPPRESS_SEC = 3.0
 
-local PLAYER_COLOR_PALETTE = {
-	Color3.fromRGB(100, 210, 255), Color3.fromRGB(125, 240, 165), Color3.fromRGB(255, 214, 102),
-	Color3.fromRGB(255, 138, 128), Color3.fromRGB(198, 156, 255), Color3.fromRGB(255, 179, 102),
-	Color3.fromRGB(115, 232, 222), Color3.fromRGB(255, 148, 214), Color3.fromRGB(178, 224, 118),
-	Color3.fromRGB(146, 178, 255),
+local DEFAULT_FIXED_SPOTS = {
+	{
+		key = "floor",
+		name = "Floor",
+		cf = CFrame.new(-197, 1163, -122),
+		locked = true,
+	},
+	{
+		key = "ev",
+		name = "E/V",
+		cf = CFrame.new(-178, 454, -129),
+		locked = true,
+	},
 }
 
-local ALERT_DURATION = 5.0
-local AUTO_PICKUP_RADIUS = 14
-local MAX_LOG_ENTRIES = 80
-local MAX_CHAT_LOGS = 350
-local ATTACKER_MEMORY_SEC = 12.0
+local function safeFont(name, fallback)
+	local ok, f = pcall(function() return Enum.Font[name] end)
+	return (ok and f) or fallback or Enum.Font.SourceSans
+end
 
-local LOADER_SCRIPT = [=[local urls = {
-	"https://pastebin.com/raw/78F16gPy",
-	"https://pastebin.com/raw/awXHZ4nb",
-	"https://pastebin.com/raw/NNhe87Xn",
-}
+local FONT_BOLD = safeFont("GothamBold", Enum.Font.SourceSansBold)
+local FONT_MED = safeFont("GothamMedium", Enum.Font.SourceSans)
 
-for _, url in ipairs(urls) do
-	local ok, src = pcall(function() return game:HttpGet(url) end)
-	if ok and type(src) == "string" and #src > 0 then
-		local fn, loadErr = loadstring(src)
-		if fn then
-			task.spawn(function()
-				local runOk, runErr = pcall(fn)
-				if not runOk then warn("[Loader Run Error]", url, runErr) end
-			end)
-		else
-			warn("[Loader Compile Error]", url, loadErr)
-		end
-	else
-		warn("[Loader Fetch Error]", url, src)
+local function cleanText(inst)
+	if inst and (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then
+		inst.TextStrokeTransparency = 1
 	end
-end]=]
+	return inst
+end
+
+local SCALE = 0.7
+local TILE_SIZE = math.floor(42 * SCALE)
+local TILE_GAP = math.max(2, math.floor(3 * SCALE))
+local PAD_X = math.floor(8 * SCALE)
+local GRID_TOP = math.floor(14 * SCALE)
+local GRID_TO_BAR_GAP = math.floor(8 * SCALE)
+local COORD_BAR_H = math.floor(20 * SCALE)
+local BOTTOM_PAD = math.floor(6 * SCALE)
+local MICRO_SIZE = UDim2.fromOffset(44, 44)
+local FULL_MENU_W = 248
+local FULL_MENU_H = 224
+
+local DUAL_W = TILE_SIZE * 2 + TILE_GAP
+local TOTAL_GRID_W = TILE_SIZE * 4 + TILE_GAP * 3
+local COMPACT_GRID_H = (TILE_SIZE * 3) + (TILE_GAP * 2)
+
+local function calcCompactSize()
+	return UDim2.fromOffset(
+		TOTAL_GRID_W + PAD_X * 2,
+		GRID_TOP + COMPACT_GRID_H + GRID_TO_BAR_GAP + COORD_BAR_H + BOTTOM_PAD
+	)
+end
+
+local COMPACT_SIZE = calcCompactSize()
+
+local state = {
+	keepPos = false,
+	coordAnchor = false,
+	lockLandscape = true,
+	antiTeleport = true,
+	menuLocked = false,
+	micro = false,
+	fullMenu = false,
+	movingToSpot = false,
+	activeFixedMoveKey = nil,
+	pendingFarTeleportCf = nil,
+	respawnAtSpotIndex = nil,
+	respawnAtFixedKey = nil,
+	activeSpotDisplayIndex = 1,
+}
+
+local spots = {}
+local nextSpotSeq = 0
 
 local isDestroyed = false
-local expanded = false
-local activeMainTab = "HUB"
-local autoPickupEnabled = false
-local activeInspectUid = nil
-local logFilter = "ALL"
-local chatFilters = { CHAT = false, DM = false }
-local chatSearchQuery = ""
-local chatPlayerFilterUids = {}
-local chatPlayerPickerOpen = false
-local expandedChatIds = {}
-local chatSeq = 0
-local combatSearchQuery = ""
-local activeTween = nil
-local tweenToken = 0
-local joinSeq = 0
-local alertQueue = {}
-local activeAlert = nil
-local chatLogs = {}
-local chatSeenKeys = {}
-local playerColorCache = {}
-local hasUnreadDm = false
-local promptDebounce = {}
-local thumbCache = {}
-local thumbFetching = {}
-local playerRecords = {}
-local selectedUids = {}
-local preAddedUids = {}
-local seenUserIds = {}
-local charDeathConns = {}
-local lastAttackerByVictim = {}
-local lastKillCreditAt = {}
-local searchQuery = ""
-local buttonFlashTokens = {}
-local isResolvingPreAdd = false
-local conns = {}
+local conns, charConns = {}, {}
+local char, hum, root = nil, nil, nil
+local lastSafeCf, lockedCf, lastValidCf = nil, nil, nil
+local antiTpSuppressUntil = 0
+local menuPos = UDim2.fromScale(0.66, 0.24)
+local microPos = UDim2.fromScale(0.84, 0.24)
+local anchorGraceUntil = 0
+local hbConn = nil
+local saveTimer = 0
+local coordTimer = 0
+local savedScreenOrientation = nil
+local lastMicroTapTime = 0
+local microDidDrag = false
 
-local function trackConn(c)
-	table.insert(conns, c)
+local cleanup = function() end
+local layoutFullMenu = function() end
+local refreshSpotListUI = function() end
+local refreshVisuals = function() end
+local refreshCoordDisplay = function() end
+local clampFrameToScreen = function() end
+local resetAllSettings = function() end
+
+local spotIndexBox = nil
+
+local function track(c)
+	if c then table.insert(conns, c) end
 	return c
 end
 
-local function copyText(txt)
-	local okCopy = false
-	pcall(function()
-		if type(setclipboard) == "function" then
-			setclipboard(txt); okCopy = true
-		elseif type(toclipboard) == "function" then
-			toclipboard(txt); okCopy = true
-		end
-	end)
-	return okCopy
-end
-
-local function flashButton(btn, baseBg, baseFg, duration)
-	local token = (buttonFlashTokens[btn] or 0) + 1
-	buttonFlashTokens[btn] = token
-	btn.BackgroundColor3 = C.ORANGE
-	btn.TextColor3 = C.BLACK
-	task.delay(duration or 0.35, function()
-		if not isDestroyed and buttonFlashTokens[btn] == token and btn and btn.Parent then
-			btn.BackgroundColor3 = baseBg
-			btn.TextColor3 = baseFg
-		end
-	end)
-end
-
-local function trimFront(str, maxLen)
-	str = tostring(str or "")
-	if #str <= maxLen then return str end
-	return "..." .. string.sub(str, #str - (maxLen - 3) + 1)
-end
-
-local function formatClock(ts)
-	if not ts then return "N/A" end
-	local ok, out = pcall(function() return os.date("%H:%M:%S", ts) end)
-	return (ok and out) or "N/A"
-end
-
-local function formatDuration(seconds)
-	if seconds == nil then return "N/A" end
-	local s = math.max(0, math.floor(seconds))
-	local m = math.floor(s / 60)
-	local h = math.floor(m / 60)
-	if h > 0 then return string.format("%dh %dm", h, m % 60) end
-	return string.format("%dm %ds", m, s % 60)
-end
-
-local function getPlayerColor(uid, sender)
-	local key = (uid and uid > 0) and ("u:" .. tostring(uid)) or ("s:" .. string.lower(tostring(sender or "")))
-	if playerColorCache[key] then return playerColorCache[key] end
-	local hash = 2166136261
-	for i = 1, #key do
-		hash = bit32.bxor(hash, string.byte(key, i))
-		hash = (hash * 16777619) % 4294967296
-	end
-	local color = PLAYER_COLOR_PALETTE[(hash % #PLAYER_COLOR_PALETTE) + 1]
-	playerColorCache[key] = color
-	return color
-end
-
-local function resolveTargetToUserId(raw)
-	local s = tostring(raw or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("^@", "")
-	if s == "" then return nil, nil, "EMPTY" end
-	local digits = s:match("^%d+$")
-	if digits then
-		local uid = tonumber(digits)
-		if not uid or uid <= 0 then return nil, nil, "INVALID ID" end
-		return uid, nil, nil
-	end
-	local ok, uid = pcall(function() return Players:GetUserIdFromNameAsync(s) end)
-	if ok and uid and tonumber(uid) and tonumber(uid) > 0 then
-		return tonumber(uid), s, nil
-	end
-	return nil, nil, "NOT FOUND"
-end
-
-local function stripRichText(raw)
-	local s = tostring(raw or "")
-	if s == "" then return "" end
-	local hasFullTrans = string.find(string.lower(s), "transparency%s*=%s*['\"]?1%.?0?['\"]?") ~= nil
-	s = s:gsub("<%s*br%s*/?%s*>", " "):gsub("</?%s*font[^>]*>", ""):gsub("</?%s*mark[^>]*>", ""):gsub("</?%s*[buis][^>]*>", ""):gsub("<[^>]+>", "")
-	s = s:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"):gsub("&quot;", '"'):gsub("^%s+", ""):gsub("%s+$", "")
-	if hasFullTrans and #s <= 4 then return "" end
-	if string.find(string.lower(s), "transparency=", 1, true) or string.find(string.lower(s), "rbxasset://fonts", 1, true) then return "" end
-	return s
-end
-
-local function isOwnUi(inst)
-	if not inst then return false end
-	local ok, full = pcall(function() return inst:GetFullName() end)
-	if not ok or not full then return false end
-	return string.find(full, "ValentineDmTestDock", 1, true) ~= nil
-		or string.find(full, "ValentineMenuGui", 1, true) ~= nil
-		or string.find(full, "ValentineLogoToggle", 1, true) ~= nil
-		or string.find(full, "ValentineMacDock", 1, true) ~= nil
-end
-
-local function isClockOrBadgeText(s)
-	s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	return s == "" or s:match("^%d+$") or s:match("^%d%d?:%d%d(:%d%d)?$") or s:match("^%d+/%d+$")
-end
-
-local function addCombatRow(rec, kind, counterpart, detail)
-	table.insert(rec.combatRows, 1, {
-		time = formatClock(os.time()), kind = kind, counterpart = counterpart or "N/A", detail = detail or "",
-	})
-	if #rec.combatRows > MAX_LOG_ENTRIES then table.remove(rec.combatRows) end
-end
-
-local function readLeaderboardKills(plr)
-	if not plr then return nil end
-	local ls = plr:FindFirstChild("leaderstats")
-	if not ls then return nil end
-	for _, child in ipairs(ls:GetChildren()) do
-		if child:IsA("IntValue") or child:IsA("NumberValue") then
-			local n = string.lower(child.Name)
-			if n == "ko" or n == "kills" or n == "kill" or string.find(n, "kill", 1, true) then
-				return tonumber(child.Value) or 0
-			end
+local function findFixedSpotByKey(key)
+	for _, sp in ipairs(DEFAULT_FIXED_SPOTS) do
+		if sp.key == key then
+			return sp
 		end
 	end
 	return nil
 end
 
-local refreshCenterAlert = function()
-	if activeAlert then
-		R.centerBtn.BackgroundTransparency = L.DOCK_TRANSPARENCY
-		R.centerBtn.BackgroundColor3 = C.BLACK
-		R.centerBtn.TextColor3 = activeAlert.color or C.ORANGE
-		R.centerBtn.Text = activeAlert.text
-	else
-		R.centerBtn.BackgroundTransparency = 1
-		R.centerBtn.BackgroundColor3 = C.BLACK
-		R.centerBtn.TextColor3 = C.GRAY
-		R.centerBtn.Text = "none"
+local function getActiveMoveTarget()
+	if state.activeFixedMoveKey then
+		local fsp = findFixedSpotByKey(state.activeFixedMoveKey)
+		if fsp then return fsp.cf end
 	end
+	local idx = tonumber(string.match(spotIndexBox and spotIndexBox.Text or "", "%d+"))
+	local targetSpot = (idx and spots[idx]) or nil
+	return targetSpot and targetSpot.cf or nil
 end
 
-local function enqueueAlert(text, color)
-	table.insert(alertQueue, { text = text, color = color or C.ORANGE, expiresAt = 0 })
-	if not activeAlert then
-		local item = table.remove(alertQueue, 1)
-		item.expiresAt = os.clock() + ALERT_DURATION
-		activeAlert = item
-		refreshCenterAlert()
-	end
+local function suppressAntiTeleport(sec)
+	antiTpSuppressUntil = math.max(antiTpSuppressUntil, os.clock() + (sec or ANTI_TP_SUPPRESS_SEC))
 end
 
-local function enqueueSelectedAlert(uid, text, color)
-	if selectedUids[uid] then enqueueAlert(text, color) end
-end
-
-local function syncHubBadges()
-	R.hubChatBtn.Text = hasUnreadDm and "CHAT  •" or "CHAT"
-	R.hubChatBtn.TextColor3 = hasUnreadDm and C.ORANGE or C.WHITE
-end
-
-local function normalizeChatKey(kind, uid, sender, text)
-	local actorKey = (uid and uid > 0) and tostring(uid) or string.lower(tostring(sender or ""))
-	return tostring(kind or "CHAT") .. "\0" .. actorKey .. "\0" .. tostring(text or "")
-end
-
-local function parseExplicitSenderBody(raw)
-	local s = stripRichText(raw)
-	if s == "" or isClockOrBadgeText(s) or s:match("^%d%d?:%d%d") then return nil, nil end
-	local sender, body = s:match("^%[?([^%]:]+)%]?%s*:%s*(.+)$")
-	if not sender or not body then return nil, nil end
-	sender = sender:gsub("^%s+", ""):gsub("%s+$", "")
-	body = body:gsub("^%s+", ""):gsub("%s+$", "")
-	if sender == "" or body == "" or #sender > 32 or isClockOrBadgeText(sender) or isClockOrBadgeText(body) then return nil, nil end
-	return sender, body
-end
-
-local refreshChatView
-local function pushPlayerMessage(rawText, uid, senderName, kindOverride)
-	local kind = (kindOverride == "DM") and "DM" or "CHAT"
-	local cleanText = stripRichText(rawText)
-	if cleanText == "" or isClockOrBadgeText(cleanText) then return end
-	local resolvedUid = tonumber(uid) or 0
-	local sender = stripRichText(senderName or "")
-	if resolvedUid > 0 then
-		local plr = Players:GetPlayerByUserId(resolvedUid)
-		if sender == "" then sender = plr and plr.DisplayName or tostring(resolvedUid) end
-		local pSender, pBody = parseExplicitSenderBody(cleanText)
-		if pBody and (pSender == sender or (plr and (pSender == plr.Name or pSender == plr.DisplayName))) then cleanText = pBody end
-	else
-		local pSender, pBody = parseExplicitSenderBody(cleanText)
-		if not pSender or not pBody then return end
-		sender = pSender; cleanText = pBody
-		local matched = Players:FindFirstChild(sender)
-		if matched then resolvedUid = matched.UserId; sender = matched.DisplayName end
-	end
-	if sender == "" or cleanText == "" then return end
-	local key = normalizeChatKey(kind, resolvedUid, sender, cleanText)
-	if chatSeenKeys[key] then return end
-	chatSeenKeys[key] = true
-	chatSeq += 1
-	table.insert(chatLogs, 1, {
-		id = chatSeq, time = formatClock(os.time()), userId = resolvedUid, sender = sender,
-		text = cleanText, kind = kind, color = getPlayerColor(resolvedUid, sender),
-	})
-	if #chatLogs > MAX_CHAT_LOGS then
-		local removed = table.remove(chatLogs)
-		if removed then
-			expandedChatIds[removed.id] = nil
-			chatSeenKeys[normalizeChatKey(removed.kind, removed.userId, removed.sender, removed.text)] = nil
+local function applyScreenRotationLock()
+	if isDestroyed then return end
+	pcall(function()
+		if savedScreenOrientation == nil then
+			savedScreenOrientation = playerGui.ScreenOrientation
 		end
-	end
-	if kind == "DM" and resolvedUid ~= player.UserId then
-		hasUnreadDm = true
-		syncHubBadges()
-		R.dmPopup.Visible = true
-		enqueueAlert(string.format("DM %s", sender), C.ORANGE)
-	end
-	if refreshChatView and expanded and activeMainTab == "CHAT" then refreshChatView() end
-end
-
-local function pruneInvalidChatLogs()
-	for i = #chatLogs, 1, -1 do
-		local item = chatLogs[i]
-		if not item or item.kind == "SYS" or isClockOrBadgeText(item.text) or isClockOrBadgeText(item.sender) then
-			if item then
-				expandedChatIds[item.id] = nil
-				chatSeenKeys[normalizeChatKey(item.kind, item.userId, item.sender, item.text)] = nil
-			end
-			table.remove(chatLogs, i)
+		if state.lockLandscape then
+			playerGui.ScreenOrientation = Enum.ScreenOrientation.LandscapeSensor
 		else
-			item.color = getPlayerColor(item.userId, item.sender)
+			playerGui.ScreenOrientation = savedScreenOrientation or Enum.ScreenOrientation.Default
 		end
-	end
+	end)
 end
 
-local function scanChatGuiRoot(root)
-	if not root then return end
-	for _, desc in ipairs(root:GetDescendants()) do
-		if desc:IsA("TextLabel") and desc.Visible and desc.TextTransparency < 0.85 and not isOwnUi(desc) then
-			local n, anc = string.lower(desc.Name), string.lower(desc:GetFullName())
-			local isChatArea = string.find(anc, "experiencechat", 1, true) or string.find(anc, "chatscroll", 1, true)
-				or string.find(anc, "bubblechat", 1, true) or string.find(anc, "defaultchatsystem", 1, true)
-			local isJunk = string.find(n, "channel", 1, true) or string.find(n, "badge", 1, true) or string.find(n, "unread", 1, true)
-				or string.find(n, "count", 1, true) or string.find(n, "time", 1, true) or string.find(n, "clock", 1, true) or string.find(n, "placeholder", 1, true)
-			if isChatArea and not isJunk then
-				local sender, body = parseExplicitSenderBody(desc.Text)
-				if sender and body and #body <= 400 then pushPlayerMessage(body, 0, sender, "CHAT") end
-			end
+local function restoreScreenRotationLock()
+	pcall(function()
+		if savedScreenOrientation ~= nil then
+			playerGui.ScreenOrientation = savedScreenOrientation
+			savedScreenOrientation = nil
+		else
+			playerGui.ScreenOrientation = Enum.ScreenOrientation.Default
 		end
+	end)
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ValentineR1Gui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function() gui.IgnoreGuiInset = true end)
+gui.Parent = playerGui
+
+local spotMarkerFolder = Instance.new("Folder")
+spotMarkerFolder.Name = "ValentineR1SpotMarkers"
+spotMarkerFolder.Parent = workspace
+
+local function destroySpotMarker(sp)
+	if sp and sp.marker then
+		pcall(function() sp.marker:Destroy() end)
+		sp.marker = nil
 	end
 end
 
-local function syncGameChatFeed()
-	pcall(function() scanChatGuiRoot(player:FindFirstChild("PlayerGui")) end)
-	pcall(function() scanChatGuiRoot(game:GetService("CoreGui")) end)
+local function clearAllSpotMarkers()
+	for _, sp in ipairs(spots) do
+		destroySpotMarker(sp)
+	end
+	pcall(function()
+		spotMarkerFolder:ClearAllChildren()
+	end)
 end
 
-local function preAddPlayerByUserId(uid, knownName)
-	if not uid or uid <= 0 then return nil end
-	selectedUids[uid] = true
-	if Players:GetPlayerByUserId(uid) then
-		preAddedUids[uid] = nil
-		return playerRecords[uid]
-	end
-	local existing = playerRecords[uid]
-	if existing then
-		preAddedUids[uid] = true
-		if knownName and knownName ~= "" then existing.name = knownName; existing.displayName = knownName end
-		return existing
-	end
-	joinSeq += 1
-	preAddedUids[uid] = true
-	local rec = {
-		userId = uid, name = knownName or tostring(uid), displayName = knownName or ("@" .. tostring(uid)),
-		online = false, preAdded = true, joinOrder = joinSeq, combatRows = {},
-	}
-	playerRecords[uid] = rec
-	return rec
-end
+local function createOrUpdateSpotMarker(idx, sp)
+	if isDestroyed or not sp or not sp.cf or sp.locked then return end
+	local isHereRp = (state.respawnAtSpotIndex == idx)
+	local markerColor = isHereRp and C_GREEN or C_ORANGE
 
-local function recordPlayer(plr, online, isInitialRoster)
-	if not plr then return end
-	local uid = plr.UserId
-	local nowWall, nowClock = os.time(), os.clock()
-	local prev = playerRecords[uid]
-	seenUserIds[uid] = true
-	if not prev then
-		joinSeq += 1
-		local initial = (isInitialRoster == true)
-		prev = {
-			userId = uid, name = plr.Name or tostring(uid), displayName = plr.DisplayName or (plr.Name or tostring(uid)),
-			online = online, preAdded = false, joinOrder = joinSeq,
-			joinedAtWall = initial and nil or nowWall, joinedAtClock = initial and nil or nowClock,
-			accumulatedPlaySec = initial and nil or 0, lastKills = readLeaderboardKills(plr),
-			sessionKills = 0, deaths = 0, combatRows = {},
-		}
-		playerRecords[uid] = prev
-		if not initial and online then enqueueSelectedAlert(uid, string.format("%s JOINED", prev.displayName), C.ONLINE) end
+	if not sp.marker or not sp.marker.Parent then
+		local part = Instance.new("Part")
+		part.Name = "SpotMarker_" .. tostring(sp.id)
+		part.Size = Vector3.new(0.25, 3.6, 3.6)
+		part.Shape = Enum.PartType.Cylinder
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanTouch = false
+		part.CanQuery = false
+		part.Material = Enum.Material.Neon
+		part.Color = markerColor
+		part.Transparency = 0.45
+		part.CFrame = CFrame.new(sp.cf.Position - Vector3.new(0, 2.8, 0)) * CFrame.Angles(0, 0, math.rad(90))
+		part.Parent = spotMarkerFolder
+
+		local bb = Instance.new("BillboardGui")
+		bb.Name = "SpotTag"
+		bb.Adornee = part
+		bb.Size = UDim2.fromOffset(110, 22)
+		bb.StudsOffset = Vector3.new(0, 3.2, 0)
+		bb.AlwaysOnTop = true
+		bb.Parent = part
+
+		local pill = Instance.new("Frame")
+		pill.Name = "Pill"
+		pill.Size = UDim2.fromScale(1, 1)
+		pill.BackgroundColor3 = C_BLACK
+		pill.BackgroundTransparency = 0.35
+		pill.BorderSizePixel = 0
+		pill.Parent = bb
+		Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+		local st = Instance.new("UIStroke", pill)
+		st.Name = "Ring"
+		st.Color = markerColor
+		st.Thickness = 1.5
+		st.Transparency = 0.1
+
+		local lbl = cleanText(Instance.new("TextLabel"))
+		lbl.Name = "Label"
+		lbl.Size = UDim2.new(1, -10, 1, 0)
+		lbl.Position = UDim2.fromOffset(5, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = markerColor
+		lbl.TextSize = 10
+		lbl.Font = FONT_BOLD
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.Text = tostring(idx) .. " · " .. tostring(sp.name)
+		lbl.Parent = pill
+
+		sp.marker = part
 	else
-		local wasPreAdded = (prev.preAdded == true)
-		prev.name = plr.Name or prev.name
-		prev.displayName = plr.DisplayName or prev.displayName
-		if online and not prev.online then
-			joinSeq += 1
-			prev.joinOrder = joinSeq; prev.online = true; prev.preAdded = false
-			prev.joinedAtWall = nowWall; prev.joinedAtClock = nowClock; prev.leftAtWall = nil
-			prev.accumulatedPlaySec = prev.accumulatedPlaySec or 0
-			prev.sessionKills = prev.sessionKills or 0; prev.deaths = prev.deaths or 0; prev.combatRows = prev.combatRows or {}
-			local lbKills = readLeaderboardKills(plr)
-			if lbKills ~= nil then prev.lastKills = lbKills end
-			preAddedUids[uid] = nil
-			if wasPreAdded or selectedUids[uid] then enqueueAlert(string.format("%s JOINED", prev.displayName), C.ONLINE) end
-		elseif (not online) and prev.online then
-			prev.online = false; prev.leftAtWall = nowWall
-			if prev.joinedAtClock ~= nil then
-				prev.accumulatedPlaySec = (prev.accumulatedPlaySec or 0) + math.max(0, nowClock - prev.joinedAtClock)
-			end
-			enqueueSelectedAlert(uid, string.format("%s LEFT", prev.displayName), C.DANGER)
+		sp.marker.Color = markerColor
+		sp.marker.CFrame = CFrame.new(sp.cf.Position - Vector3.new(0, 2.8, 0)) * CFrame.Angles(0, 0, math.rad(90))
+		local bb = sp.marker:FindFirstChild("SpotTag")
+		local pill = bb and bb:FindFirstChild("Pill")
+		local st = pill and pill:FindFirstChild("Ring")
+		local lbl = pill and pill:FindFirstChild("Label")
+		if st then st.Color = markerColor end
+		if lbl then
+			lbl.TextColor3 = markerColor
+			lbl.Text = tostring(idx) .. " · " .. tostring(sp.name)
 		end
 	end
 end
 
-local function getPlaySeconds(rec)
-	if rec.preAdded or (rec.accumulatedPlaySec == nil and rec.joinedAtClock == nil) then return nil end
-	local base = rec.accumulatedPlaySec or 0
-	if rec.online and rec.joinedAtClock ~= nil then base += math.max(0, os.clock() - rec.joinedAtClock) end
-	return base
-end
-
-local function recordKillEvent(killerUid, victimRec, detailText)
-	if not killerUid or not victimRec or killerUid == victimRec.userId then return end
-	local now = os.clock()
-	if (lastKillCreditAt[victimRec.userId] or 0) > (now - 0.8) then return end
-	lastKillCreditAt[victimRec.userId] = now + 0.8
-	local killerRec = playerRecords[killerUid]
-	local victimTag = string.format("%s (@%s)", victimRec.displayName, victimRec.name)
-	local detail = detailText or "Eliminated"
-	if killerRec and not killerRec.preAdded then
-		killerRec.sessionKills = (killerRec.sessionKills or 0) + 1
-		local liveKiller = Players:GetPlayerByUserId(killerUid)
-		local lbKills = liveKiller and readLeaderboardKills(liveKiller) or nil
-		if lbKills ~= nil then killerRec.lastKills = math.max(killerRec.lastKills or lbKills, lbKills)
-		elseif killerRec.lastKills ~= nil then killerRec.lastKills += 1 end
-		addCombatRow(killerRec, "KILL", victimTag, detail)
-		enqueueSelectedAlert(killerUid, string.format("%s KILLED %s", killerRec.displayName, victimRec.displayName), C.ORANGE)
-	end
-	if not victimRec.preAdded then
-		victimRec.deaths = (victimRec.deaths or 0) + 1
-		local killerTag = killerRec and string.format("%s (@%s)", killerRec.displayName, killerRec.name) or ("ID " .. tostring(killerUid))
-		addCombatRow(victimRec, "DEATH", killerTag, detail)
-		enqueueSelectedAlert(victimRec.userId, string.format("%s DIED", victimRec.displayName), C.DANGER)
+local function refreshAllSpotMarkers()
+	if isDestroyed then return end
+	for idx, sp in ipairs(spots) do
+		createOrUpdateSpotMarker(idx, sp)
 	end
 end
 
-local function setRecentAttacker(victimUid, attackerPlr)
-	if not victimUid or not attackerPlr or not attackerPlr:IsA("Player") or attackerPlr.UserId == victimUid then return end
-	recordPlayer(attackerPlr, true, false)
-	lastAttackerByVictim[victimUid] = { attackerUid = attackerPlr.UserId, at = os.clock() }
+local function isAnchorEnforcingNow()
+	return state.coordAnchor and lockedCf ~= nil and os.clock() >= anchorGraceUntil
 end
 
-local function getRecentAttackerUid(victimUid, hum)
-	local creator = hum and hum:FindFirstChild("creator")
-	local creatorVal = creator and creator.Value
-	if typeof(creatorVal) == "Instance" and creatorVal:IsA("Player") and creatorVal.UserId ~= victimUid then
-		return creatorVal.UserId, "Creator tag"
-	end
-	local entry = lastAttackerByVictim[victimUid]
-	if entry and (os.clock() - entry.at) <= ATTACKER_MEMORY_SEC and entry.attackerUid ~= victimUid then
-		return entry.attackerUid, "Hit -> Self-destruct"
-	end
-	return nil, nil
-end
-
-local function syncLeaderboardKillsForPlayer(plr)
-	if not plr then return end
-	recordPlayer(plr, true, false)
-	local rec = playerRecords[plr.UserId]
-	if not rec or rec.preAdded then return end
-	local lbKills = readLeaderboardKills(plr)
-	if lbKills == nil then return end
-	if rec.lastKills ~= nil and lbKills > rec.lastKills then
-		local delta = lbKills - rec.lastKills
-		rec.lastKills = lbKills
-		local creditedRecently = false
-		for victimUid, t in pairs(lastKillCreditAt) do
-			if victimUid ~= plr.UserId and t > os.clock() then creditedRecently = true; break end
+local function snapRootToCFrame(cf)
+	local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+	local h = hum or (player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+	if not r or not cf then return end
+	pcall(function()
+		if h then
+			h.Sit = false
+			h.PlatformStand = false
 		end
-		if not creditedRecently then
-			rec.sessionKills = (rec.sessionKills or 0) + delta
-			addCombatRow(rec, "KILL", string.format("+%d Leaderboard", delta), "Sync")
-		end
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+		r.CFrame = cf
+		lastValidCf = cf
+	end)
+end
+
+local function stepAntiTeleport(r, dt)
+	if isDestroyed or not state.antiTeleport or state.movingToSpot or state.coordAnchor then return end
+	if not r or not r.Parent then
+		lastValidCf = nil
+		return
+	end
+	if os.clock() < antiTpSuppressUntil then
+		lastValidCf = r.CFrame
+		return
+	end
+	if not lastValidCf then
+		lastValidCf = r.CFrame
+		return
+	end
+	local dist = (r.Position - lastValidCf.Position).Magnitude
+	local maxAllowed = math.max(28, (r.AssemblyLinearVelocity.Magnitude * math.max(dt, 0.016)) + 16)
+	if dist > maxAllowed then
+		snapRootToCFrame(lastValidCf)
 	else
-		rec.lastKills = lbKills
+		lastValidCf = r.CFrame
 	end
 end
 
-local function bindCharacterDeathTracker(plr)
-	if charDeathConns[plr.UserId] then
-		pcall(function() charDeathConns[plr.UserId]:Disconnect() end)
-		charDeathConns[plr.UserId] = nil
+local microFrame = Instance.new("Frame")
+microFrame.Name = "ValentineR1MicroFrame"
+microFrame.Size = MICRO_SIZE
+microFrame.Position = microPos
+microFrame.BackgroundTransparency = 1
+microFrame.BorderSizePixel = 0
+microFrame.Active = true
+microFrame.Visible = false
+microFrame.Parent = gui
+
+local microBtn = Instance.new("TextButton")
+microBtn.Name = "MicroToggle"
+microBtn.Size = UDim2.fromScale(1, 1)
+microBtn.Position = UDim2.fromOffset(0, 0)
+microBtn.BackgroundColor3 = C_DARK_GRAY
+microBtn.BorderSizePixel = 0
+microBtn.Text = ""
+microBtn.AutoButtonColor = false
+microBtn.Active = true
+microBtn.Parent = microFrame
+Instance.new("UICorner", microBtn).CornerRadius = UDim.new(1, 0)
+
+local microInnerRing = Instance.new("Frame")
+microInnerRing.Size = UDim2.new(1, -10, 1, -10)
+microInnerRing.Position = UDim2.fromOffset(5, 5)
+microInnerRing.BackgroundColor3 = C_LIGHT_GRAY
+microInnerRing.BorderSizePixel = 0
+microInnerRing.Active = false
+microInnerRing.Parent = microBtn
+Instance.new("UICorner", microInnerRing).CornerRadius = UDim.new(1, 0)
+
+local microCenterCut = Instance.new("Frame")
+microCenterCut.Size = UDim2.new(1, -6, 1, -6)
+microCenterCut.Position = UDim2.fromOffset(3, 3)
+microCenterCut.BackgroundColor3 = C_DARK_GRAY
+microCenterCut.BorderSizePixel = 0
+microCenterCut.Active = false
+microCenterCut.Parent = microInnerRing
+Instance.new("UICorner", microCenterCut).CornerRadius = UDim.new(1, 0)
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "ValentineR1Frame"
+mainFrame.Size = COMPACT_SIZE
+mainFrame.Position = menuPos
+mainFrame.BackgroundColor3 = C_BLACK
+mainFrame.BackgroundTransparency = 1
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = gui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
+
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = C_BORDER_LIGHT
+mainStroke.Thickness = 1
+mainStroke.Enabled = false
+
+local compactGrid = Instance.new("Frame")
+compactGrid.Name = "CompactGrid"
+compactGrid.Size = UDim2.new(1, -PAD_X * 2, 0, COMPACT_GRID_H)
+compactGrid.Position = UDim2.fromOffset(PAD_X, GRID_TOP)
+compactGrid.BackgroundTransparency = 1
+compactGrid.Active = true
+compactGrid.Parent = mainFrame
+
+local compactLayout = Instance.new("UIListLayout", compactGrid)
+compactLayout.FillDirection = Enum.FillDirection.Vertical
+compactLayout.Padding = UDim.new(0, TILE_GAP)
+compactLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local function makeRow(order)
+	local r = Instance.new("Frame")
+	r.LayoutOrder = order
+	r.Size = UDim2.new(1, 0, 0, TILE_SIZE)
+	r.BackgroundTransparency = 1
+	r.Active = true
+	r.Parent = compactGrid
+
+	local l = Instance.new("UIListLayout", r)
+	l.FillDirection = Enum.FillDirection.Horizontal
+	l.Padding = UDim.new(0, TILE_GAP)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	return r
+end
+
+local function makeCircle(parent, order, txt, bg, w, tSize)
+	local b = cleanText(Instance.new("TextButton"))
+	b.LayoutOrder = order
+	b.Size = UDim2.fromOffset(w or TILE_SIZE, TILE_SIZE)
+	b.BackgroundColor3 = bg or C_DARK_GRAY
+	b.BorderSizePixel = 0
+	b.Text = txt
+	b.TextColor3 = C_TEXT
+	b.TextSize = tSize or 8
+	b.Font = FONT_BOLD
+	b.AutoButtonColor = false
+	b.Active = true
+	b.Parent = parent
+	Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+	return b
+end
+
+local topRow = makeRow(1)
+local rotLockBtn = makeCircle(topRow, 1, "ROT", C_ORANGE, TILE_SIZE, 8)
+local antiTpBtn = makeCircle(topRow, 2, "TP/x", C_ORANGE, TILE_SIZE, 7)
+local openFullMenuBtn = makeCircle(topRow, 3, "+", C_ORANGE, TILE_SIZE, 12)
+local xMicroBtn = makeCircle(topRow, 4, "x", C_RED_BTN, TILE_SIZE, 13)
+
+local caRpRow = makeRow(2)
+local caBtn = makeCircle(caRpRow, 1, "PIN", C_DARK_GRAY, DUAL_W, 9)
+local rpBtn = makeCircle(caRpRow, 2, "RP", C_DARK_GRAY, DUAL_W, 9)
+
+local spotActionRow = makeRow(3)
+local addSpotBtn = makeCircle(spotActionRow, 1, "+", C_DARK_GRAY, TILE_SIZE, 12)
+local delSpotBtn = makeCircle(spotActionRow, 2, "-", C_DARK_GRAY, TILE_SIZE, 12)
+
+spotIndexBox = cleanText(Instance.new("TextBox"))
+spotIndexBox.Name = "SpotIndexInput"
+spotIndexBox.LayoutOrder = 3
+spotIndexBox.Size = UDim2.fromOffset(TILE_SIZE, TILE_SIZE)
+spotIndexBox.BackgroundColor3 = C_CARD
+spotIndexBox.BorderSizePixel = 0
+spotIndexBox.Text = "1"
+spotIndexBox.PlaceholderText = "#"
+spotIndexBox.PlaceholderColor3 = C_MUTED
+spotIndexBox.TextColor3 = C_ORANGE
+spotIndexBox.TextSize = 9
+spotIndexBox.Font = FONT_BOLD
+spotIndexBox.ClearTextOnFocus = false
+spotIndexBox.Active = true
+spotIndexBox.Parent = spotActionRow
+Instance.new("UICorner", spotIndexBox).CornerRadius = UDim.new(1, 0)
+
+local goSpotBtn = makeCircle(spotActionRow, 4, "GO", C_ORANGE, TILE_SIZE, 8)
+
+local coordInfoBar = Instance.new("Frame")
+coordInfoBar.Name = "CoordInfoBar"
+coordInfoBar.Size = UDim2.new(1, -PAD_X * 2, 0, COORD_BAR_H)
+coordInfoBar.Position = UDim2.fromOffset(PAD_X, GRID_TOP + COMPACT_GRID_H + GRID_TO_BAR_GAP)
+coordInfoBar.BackgroundColor3 = C_BLACK
+coordInfoBar.BorderSizePixel = 0
+coordInfoBar.ClipsDescendants = true
+coordInfoBar.Active = true
+coordInfoBar.Parent = mainFrame
+Instance.new("UICorner", coordInfoBar).CornerRadius = UDim.new(1, 0)
+
+local coordInfoStroke = Instance.new("UIStroke", coordInfoBar)
+coordInfoStroke.Color = C_BORDER_LIGHT
+coordInfoStroke.Thickness = 0.8
+coordInfoStroke.Transparency = 0.45
+
+local coordInfoLbl = cleanText(Instance.new("TextLabel"))
+coordInfoLbl.Name = "CoordLabel"
+coordInfoLbl.Size = UDim2.new(1, -8, 1, 0)
+coordInfoLbl.Position = UDim2.fromOffset(4, 0)
+coordInfoLbl.BackgroundTransparency = 1
+coordInfoLbl.Text = "X:0 Y:0 Z:0"
+coordInfoLbl.TextColor3 = C_ORANGE
+coordInfoLbl.TextSize = 7
+coordInfoLbl.Font = FONT_BOLD
+coordInfoLbl.TextXAlignment = Enum.TextXAlignment.Center
+coordInfoLbl.TextYAlignment = Enum.TextYAlignment.Center
+coordInfoLbl.TextTruncate = Enum.TextTruncate.AtEnd
+coordInfoLbl.Active = false
+coordInfoLbl.Parent = coordInfoBar
+
+local fullMenuFrame = Instance.new("Frame")
+fullMenuFrame.Name = "FullMenuFrame"
+fullMenuFrame.Size = UDim2.fromOffset(FULL_MENU_W, FULL_MENU_H)
+fullMenuFrame.Position = UDim2.fromOffset(0, 0)
+fullMenuFrame.BackgroundColor3 = C_BLACK
+fullMenuFrame.BorderSizePixel = 0
+fullMenuFrame.Active = true
+fullMenuFrame.Visible = false
+fullMenuFrame.Parent = mainFrame
+Instance.new("UICorner", fullMenuFrame).CornerRadius = UDim.new(0, 14)
+
+local fullStroke = Instance.new("UIStroke", fullMenuFrame)
+fullStroke.Color = C_BORDER_LIGHT
+fullStroke.Thickness = 1
+fullStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+local fullHeader = Instance.new("Frame")
+fullHeader.Name = "Header"
+fullHeader.Size = UDim2.new(1, 0, 0, 26)
+fullHeader.BackgroundColor3 = C_PANEL
+fullHeader.BorderSizePixel = 0
+fullHeader.Active = true
+fullHeader.Parent = fullMenuFrame
+Instance.new("UICorner", fullHeader).CornerRadius = UDim.new(0, 14)
+
+local fullHeaderCover = Instance.new("Frame")
+fullHeaderCover.Size = UDim2.new(1, 0, 0, 10)
+fullHeaderCover.Position = UDim2.new(0, 0, 1, -10)
+fullHeaderCover.BackgroundColor3 = C_PANEL
+fullHeaderCover.BorderSizePixel = 0
+fullHeaderCover.Active = false
+fullHeaderCover.Parent = fullHeader
+
+local versionLabel = cleanText(Instance.new("TextLabel"))
+versionLabel.Name = "VersionLabel"
+versionLabel.Size = UDim2.new(1, -96, 1, 0)
+versionLabel.Position = UDim2.fromOffset(10, 0)
+versionLabel.BackgroundTransparency = 1
+versionLabel.Text = VERSION_TEXT
+versionLabel.TextColor3 = C_LIGHT_GRAY
+versionLabel.TextSize = 9
+versionLabel.Font = FONT_MED
+versionLabel.TextXAlignment = Enum.TextXAlignment.Left
+versionLabel.TextYAlignment = Enum.TextYAlignment.Center
+versionLabel.TextTruncate = Enum.TextTruncate.AtEnd
+versionLabel.Active = false
+versionLabel.Parent = fullHeader
+
+local menuAddSpotBtn = cleanText(Instance.new("TextButton"))
+menuAddSpotBtn.Name = "MenuAddSpotBtn"
+menuAddSpotBtn.Size = UDim2.fromOffset(24, 18)
+menuAddSpotBtn.Position = UDim2.new(1, -78, 0.5, -9)
+menuAddSpotBtn.BackgroundColor3 = C_CARD
+menuAddSpotBtn.BorderSizePixel = 0
+menuAddSpotBtn.Text = "+S"
+menuAddSpotBtn.TextColor3 = C_ORANGE
+menuAddSpotBtn.TextSize = 8
+menuAddSpotBtn.Font = FONT_BOLD
+menuAddSpotBtn.AutoButtonColor = false
+menuAddSpotBtn.Active = true
+menuAddSpotBtn.Parent = fullHeader
+Instance.new("UICorner", menuAddSpotBtn).CornerRadius = UDim.new(0, 6)
+
+local menuDelSpotBtn = cleanText(Instance.new("TextButton"))
+menuDelSpotBtn.Name = "MenuDelSpotBtn"
+menuDelSpotBtn.Size = UDim2.fromOffset(24, 18)
+menuDelSpotBtn.Position = UDim2.new(1, -52, 0.5, -9)
+menuDelSpotBtn.BackgroundColor3 = C_CARD
+menuDelSpotBtn.BorderSizePixel = 0
+menuDelSpotBtn.Text = "-S"
+menuDelSpotBtn.TextColor3 = C_RED_BTN
+menuDelSpotBtn.TextSize = 8
+menuDelSpotBtn.Font = FONT_BOLD
+menuDelSpotBtn.AutoButtonColor = false
+menuDelSpotBtn.Active = true
+menuDelSpotBtn.Parent = fullHeader
+Instance.new("UICorner", menuDelSpotBtn).CornerRadius = UDim.new(0, 6)
+
+local backToCompactBtn = cleanText(Instance.new("TextButton"))
+backToCompactBtn.Name = "BackToCompactBtn"
+backToCompactBtn.Size = UDim2.fromOffset(22, 18)
+backToCompactBtn.Position = UDim2.new(1, -26, 0.5, -9)
+backToCompactBtn.BackgroundColor3 = C_CARD
+backToCompactBtn.BorderSizePixel = 0
+backToCompactBtn.Text = "<"
+backToCompactBtn.TextColor3 = C_ORANGE
+backToCompactBtn.TextSize = 11
+backToCompactBtn.Font = FONT_BOLD
+backToCompactBtn.AutoButtonColor = false
+backToCompactBtn.Active = true
+backToCompactBtn.Parent = fullHeader
+Instance.new("UICorner", backToCompactBtn).CornerRadius = UDim.new(0, 8)
+
+local spotListSec = Instance.new("Frame")
+spotListSec.Name = "SpotListSection"
+spotListSec.Size = UDim2.new(1, -12, 0, 158)
+spotListSec.Position = UDim2.fromOffset(6, 32)
+spotListSec.BackgroundColor3 = C_PANEL
+spotListSec.BorderSizePixel = 0
+spotListSec.Active = true
+spotListSec.Parent = fullMenuFrame
+Instance.new("UICorner", spotListSec).CornerRadius = UDim.new(0, 8)
+
+local spotScroll = Instance.new("ScrollingFrame")
+spotScroll.Name = "SpotScroll"
+spotScroll.Size = UDim2.new(1, -8, 1, -8)
+spotScroll.Position = UDim2.fromOffset(4, 4)
+spotScroll.BackgroundTransparency = 1
+spotScroll.BorderSizePixel = 0
+spotScroll.ScrollBarThickness = 2
+spotScroll.ScrollBarImageColor3 = C_ORANGE
+spotScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+spotScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+spotScroll.Active = true
+spotScroll.Parent = spotListSec
+
+local spotLay = Instance.new("UIListLayout", spotScroll)
+spotLay.Padding = UDim.new(0, 4)
+spotLay.SortOrder = Enum.SortOrder.LayoutOrder
+
+local bottomRow = Instance.new("Frame")
+bottomRow.Name = "BottomActionRow"
+bottomRow.Size = UDim2.new(1, -12, 0, 24)
+bottomRow.Position = UDim2.fromOffset(6, 194)
+bottomRow.BackgroundTransparency = 1
+bottomRow.Active = false
+bottomRow.Parent = fullMenuFrame
+
+local resetBtn = cleanText(Instance.new("TextButton"))
+resetBtn.Name = "ResetBtn"
+resetBtn.Size = UDim2.new(1 / 3, -3, 1, 0)
+resetBtn.Position = UDim2.fromOffset(0, 0)
+resetBtn.BackgroundColor3 = C_BLUE
+resetBtn.BorderSizePixel = 0
+resetBtn.Text = "Reset"
+resetBtn.TextColor3 = C_TEXT
+resetBtn.TextSize = 9
+resetBtn.Font = FONT_BOLD
+resetBtn.AutoButtonColor = false
+resetBtn.Active = true
+resetBtn.Parent = bottomRow
+Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0, 8)
+
+local offBtn = cleanText(Instance.new("TextButton"))
+offBtn.Name = "OffBtn"
+offBtn.Size = UDim2.new(1 / 3, -3, 1, 0)
+offBtn.Position = UDim2.new(1 / 3, 1.5, 0, 0)
+offBtn.BackgroundColor3 = C_RED_BTN
+offBtn.BorderSizePixel = 0
+offBtn.Text = "OFF"
+offBtn.TextColor3 = C_TEXT
+offBtn.TextSize = 10
+offBtn.Font = FONT_BOLD
+offBtn.AutoButtonColor = false
+offBtn.Active = true
+offBtn.Parent = bottomRow
+Instance.new("UICorner", offBtn).CornerRadius = UDim.new(0, 8)
+
+local pinMenuBtn = cleanText(Instance.new("TextButton"))
+pinMenuBtn.Name = "PinMenuBtn"
+pinMenuBtn.Size = UDim2.new(1 / 3, -3, 1, 0)
+pinMenuBtn.Position = UDim2.new(2 / 3, 3, 0, 0)
+pinMenuBtn.BackgroundColor3 = C_CARD
+pinMenuBtn.BorderSizePixel = 0
+pinMenuBtn.Text = "PIN:OFF"
+pinMenuBtn.TextColor3 = C_TEXT
+pinMenuBtn.TextSize = 9
+pinMenuBtn.Font = FONT_BOLD
+pinMenuBtn.AutoButtonColor = false
+pinMenuBtn.Active = true
+pinMenuBtn.Parent = bottomRow
+Instance.new("UICorner", pinMenuBtn).CornerRadius = UDim.new(0, 8)
+
+refreshCoordDisplay = function()
+	if isDestroyed then return end
+	local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+	if r and r.Parent then
+		local p = r.Position
+		coordInfoLbl.Text = string.format("X:%.0f Y:%.0f Z:%.0f", p.X, p.Y, p.Z)
+		coordInfoLbl.TextColor3 = state.coordAnchor and C_GREEN or C_ORANGE
+	else
+		coordInfoLbl.Text = "X:0 Y:0 Z:0"
+		coordInfoLbl.TextColor3 = C_MUTED
 	end
-	local function hookChar(char)
-		local cList = {}
-		local function trackCreator(inst)
-			if inst and inst.Name == "creator" and inst:IsA("ObjectValue") then
-				local v = inst.Value
-				if typeof(v) == "Instance" and v:IsA("Player") then setRecentAttacker(plr.UserId, v) end
-				table.insert(cList, inst:GetPropertyChangedSignal("Value"):Connect(function()
-					local nv = inst.Value
-					if typeof(nv) == "Instance" and nv:IsA("Player") then setRecentAttacker(plr.UserId, nv) end
-				end))
-			end
+end
+
+clampFrameToScreen = function(frame, fallbackSize)
+	if isDestroyed or not frame or not frame.Parent then return end
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local w = frame.AbsoluteSize.X
+	local h = frame.AbsoluteSize.Y
+	if w <= 0 or h <= 0 then
+		w = fallbackSize.X.Offset
+		h = fallbackSize.Y.Offset
+	end
+	local margin = 4
+	local maxX = math.max(margin, vp.X - w - margin)
+	local maxY = math.max(margin, vp.Y - h - margin)
+
+	local curX = (frame.Position.X.Scale * vp.X) + frame.Position.X.Offset
+	local curY = (frame.Position.Y.Scale * vp.Y) + frame.Position.Y.Offset
+	if curX < margin or curX > maxX or curY < margin or curY > maxY then
+		local clampedX = math.clamp(curX, margin, maxX)
+		local clampedY = math.clamp(curY, margin, maxY)
+		frame.Position = UDim2.new(
+			frame.Position.X.Scale,
+			math.floor((clampedX - (frame.Position.X.Scale * vp.X)) + 0.5),
+			frame.Position.Y.Scale,
+			math.floor((clampedY - (frame.Position.Y.Scale * vp.Y)) + 0.5)
+		)
+	end
+	if frame == mainFrame then
+		menuPos = frame.Position
+	elseif frame == microFrame then
+		microPos = frame.Position
+	end
+end
+
+layoutFullMenu = function()
+	if isDestroyed then return end
+	spotListSec.Position = UDim2.fromOffset(6, 32)
+	spotListSec.Size = UDim2.new(1, -12, 0, FULL_MENU_H - 66)
+	bottomRow.Position = UDim2.fromOffset(6, FULL_MENU_H - 30)
+	fullMenuFrame.Size = UDim2.fromOffset(FULL_MENU_W, FULL_MENU_H)
+	if state.fullMenu and not state.micro then
+		mainFrame.Size = fullMenuFrame.Size
+	end
+	clampFrameToScreen(mainFrame, fullMenuFrame.Size)
+end
+
+local function applyViewMode()
+	if isDestroyed then return end
+
+	if state.micro then
+		microFrame.Position = microPos
+		microFrame.Visible = true
+		mainFrame.Visible = false
+		clampFrameToScreen(microFrame, MICRO_SIZE)
+	else
+		microFrame.Visible = false
+		mainFrame.Visible = true
+		mainFrame.Position = menuPos
+		fullMenuFrame.Visible = state.fullMenu
+		compactGrid.Visible = not state.fullMenu
+		coordInfoBar.Visible = not state.fullMenu
+		mainFrame.BackgroundTransparency = state.fullMenu and 0 or 1
+		mainStroke.Enabled = state.fullMenu
+
+		if state.fullMenu then
+			layoutFullMenu()
+			refreshSpotListUI()
+		else
+			mainFrame.Size = COMPACT_SIZE
+			refreshCoordDisplay()
+			clampFrameToScreen(mainFrame, COMPACT_SIZE)
 		end
-		for _, d in ipairs(char:GetDescendants()) do trackCreator(d) end
-		table.insert(cList, char.DescendantAdded:Connect(trackCreator))
-		local hum = char:WaitForChild("Humanoid", 10)
-		if not hum then return end
-		local lastHealth = hum.Health
-		table.insert(cList, hum.HealthChanged:Connect(function(newHealth)
-			if newHealth < lastHealth then
-				local creator = hum:FindFirstChild("creator")
-				local v = creator and creator.Value
-				if typeof(v) == "Instance" and v:IsA("Player") then setRecentAttacker(plr.UserId, v) end
-			end
-			lastHealth = newHealth
-		end))
-		local handled = false
-		table.insert(cList, hum.Died:Connect(function()
-			if handled then return end; handled = true
-			recordPlayer(plr, true, false)
-			local victimRec = playerRecords[plr.UserId]
-			if not victimRec then return end
-			local killerUid, detail = getRecentAttackerUid(plr.UserId, hum)
-			if not killerUid then task.wait(0.15); killerUid, detail = getRecentAttackerUid(plr.UserId, hum) end
-			if killerUid then
-				recordKillEvent(killerUid, victimRec, detail)
-				lastAttackerByVictim[plr.UserId] = nil
+	end
+	refreshVisuals()
+end
+
+local function setMicroMode(on)
+	if isDestroyed then return end
+	lastMicroTapTime = 0
+	microDidDrag = false
+	state.micro = on
+	if on then state.fullMenu = false end
+	applyViewMode()
+end
+
+local function setFullMenuMode(on)
+	if isDestroyed then return end
+	state.micro = false
+	state.fullMenu = on
+	applyViewMode()
+end
+
+local function setMenuLocked(on)
+	if isDestroyed then return end
+	state.menuLocked = (on == true)
+	refreshVisuals()
+end
+
+local function ensureLoop()
+	if isDestroyed or hbConn then return end
+	hbConn = RunService.Heartbeat:Connect(function(dt)
+		if isDestroyed then return end
+		local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+		local h = hum or (player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+		if not r or not r.Parent or not h or h.Health <= 0 then return end
+
+		if state.movingToSpot then
+			local targetCf = getActiveMoveTarget()
+			if targetCf then
+				local dist = (r.Position - targetCf.Position).Magnitude
+				if dist <= SPOT_ARRIVAL_TOLERANCE then
+					state.movingToSpot = false
+					state.activeFixedMoveKey = nil
+					state.pendingFarTeleportCf = nil
+					lastSafeCf = targetCf
+					lastValidCf = targetCf
+					refreshVisuals()
+				else
+					if dist >= FAR_SPOT_DIST_THRESHOLD then
+						state.pendingFarTeleportCf = targetCf
+					else
+						snapRootToCFrame(targetCf)
+					end
+				end
+				return
 			else
-				victimRec.deaths = (victimRec.deaths or 0) + 1
-				addCombatRow(victimRec, "DEATH", "Self / Environment", "No attacker")
-				enqueueSelectedAlert(victimRec.userId, string.format("%s DIED", victimRec.displayName), C.DANGER)
+				state.movingToSpot = false
+				state.activeFixedMoveKey = nil
+				state.pendingFarTeleportCf = nil
+				refreshVisuals()
 			end
-			for _, c in ipairs(cList) do pcall(function() c:Disconnect() end) end
-			table.clear(cList)
-		end))
-		charDeathConns[plr.UserId] = { Disconnect = function()
-			for _, c in ipairs(cList) do pcall(function() c:Disconnect() end) end
-			table.clear(cList)
-		end }
-	end
-	if plr.Character then task.spawn(hookChar, plr.Character) end
-	trackConn(plr.CharacterAdded:Connect(hookChar))
-end
-
-for _, plr in ipairs(Players:GetPlayers()) do
-	recordPlayer(plr, true, true)
-	bindCharacterDeathTracker(plr)
-end
-
-local function refreshCountBar()
-	local nowCount = #Players:GetPlayers()
-	local totalCount, selCount = 0, 0
-	for _ in pairs(seenUserIds) do totalCount += 1 end
-	for _, on in pairs(selectedUids) do if on then selCount += 1 end end
-	R.countLbl.Text = string.format("NOW: %d   TOTAL: %d   SEL: %d", nowCount, totalCount, selCount)
-end
-
-local function countActivePlayerFilters()
-	local n = 0
-	for _, on in pairs(chatPlayerFilterUids) do if on then n += 1 end end
-	return n
-end
-
-local function rebuildChatPlayerPicker()
-	for _, child in ipairs(R.chatPlayerPicker:GetChildren()) do
-		if child:IsA("TextButton") then child:Destroy() end
-	end
-	local list = {}
-	for _, rec in pairs(playerRecords) do table.insert(list, rec) end
-	table.sort(list, function(a, b)
-		if (a.online == true) ~= (b.online == true) then return a.online == true end
-		return string.lower(a.displayName) < string.lower(b.displayName)
-	end)
-	local w = math.max(180, R.chatPlayerPicker.AbsoluteSize.X - 12)
-	R.pickerGrid.CellSize = UDim2.fromOffset(math.floor((w - 4) * 0.5), 22)
-	for i, rec in ipairs(list) do
-		local active = chatPlayerFilterUids[rec.userId] == true
-		local btn = UI.StyleText(Instance.new("TextButton"), active and C.BLACK or getPlayerColor(rec.userId, rec.displayName))
-		btn.LayoutOrder = i; btn.BackgroundColor3 = active and C.ORANGE or C.BLACK
-		btn.Text = (active and "✓ " or "") .. rec.displayName; btn.TextSize = 8; btn.Font = Enum.Font.GothamBold
-		btn.TextTruncate = Enum.TextTruncate.AtEnd; btn.ZIndex = 21; btn.Parent = R.chatPlayerPicker
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
-		btn.Activated:Connect(function()
-			chatPlayerFilterUids[rec.userId] = (not active) or nil
-			rebuildChatPlayerPicker(); refreshChatView()
-		end)
-	end
-	R.chatPlayerPicker.CanvasSize = UDim2.fromOffset(0, math.ceil(#list * 0.5) * 26 + 8)
-end
-
-refreshChatView = function()
-	pruneInvalidChatLogs()
-	local pCount = countActivePlayerFilters()
-	R.chatPlayerFilterBtn.Text = (pCount > 0) and string.format("PLAYERS (%d)", pCount) or "PLAYERS"
-	R.chatPlayerFilterBtn.BackgroundColor3 = (pCount > 0) and C.ORANGE or C.PANEL
-	R.chatPlayerFilterBtn.TextColor3 = (pCount > 0) and C.BLACK or C.WHITE
-	local isAll = (not chatFilters.CHAT) and (not chatFilters.DM) and (pCount == 0)
-	R.chatAllBtn.BackgroundColor3 = isAll and C.ORANGE or C.BLACK; R.chatAllBtn.TextColor3 = isAll and C.BLACK or C.GRAY
-	R.chatMsgBtn.BackgroundColor3 = chatFilters.CHAT and C.ORANGE or C.BLACK; R.chatMsgBtn.TextColor3 = chatFilters.CHAT and C.BLACK or C.GRAY
-	R.chatDmBtn.BackgroundColor3 = chatFilters.DM and C.ORANGE or C.BLACK; R.chatDmBtn.TextColor3 = chatFilters.DM and C.BLACK or C.GRAY
-
-	for _, item in ipairs(chatLogs) do
-		if item.kind == "DM" then
-			R.dmPopupTitle.Text = string.format("DM · %s (%s)", item.sender, item.time)
-			R.dmPopupBody.Text = item.text ~= "" and item.text or "(no text)"
-			break
 		end
-	end
-	for _, child in ipairs(R.dmScroll:GetChildren()) do
-		if child ~= R.dmEmptyLbl and (child:IsA("Frame") or child:IsA("TextLabel")) then child:Destroy() end
-	end
-	local kindActive = chatFilters.CHAT or chatFilters.DM
-	local q = string.lower(string.match(chatSearchQuery or "", "^%s*(.-)%s*$") or "")
-	local filtered = {}
-	for _, item in ipairs(chatLogs) do
-		local okKind = (not kindActive) or (chatFilters[item.kind] == true)
-		local okPlayer = (pCount == 0) or (item.userId > 0 and chatPlayerFilterUids[item.userId] == true)
-		local okQuery = (q == "") or string.find(string.lower(item.sender), q, 1, true) or string.find(string.lower(item.text), q, 1, true) or string.find(string.lower(item.time), q, 1, true)
-		if okKind and okPlayer and okQuery then table.insert(filtered, item) end
-	end
-	local availW, totalH = math.max(200, R.dmScroll.AbsoluteSize.X - 16), 8
-	for i, item in ipairs(filtered) do
-		local isExp = expandedChatIds[item.id] == true
-		local rowH = isExp and 54 or 24
-		local row = Instance.new("Frame")
-		row.LayoutOrder = i; row.Position = UDim2.fromOffset(4, totalH - 4); row.Size = UDim2.new(1, -12, 0, rowH)
-		row.BackgroundColor3 = (i % 2 == 1) and C.PANEL or C.BLACK; row.BorderSizePixel = 0; row.ZIndex = 8; row.Parent = R.dmScroll
-		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
-		if item.kind == "DM" then UI.AddBorder(row, C.ORANGE, 0.35) end
-		local timeLbl = UI.StyleText(Instance.new("TextLabel"), C.GRAY)
-		timeLbl.Position = UDim2.fromOffset(6, 3); timeLbl.Size = UDim2.fromOffset(48, 16); timeLbl.BackgroundTransparency = 1
-		timeLbl.Text = item.time; timeLbl.TextSize = 8; timeLbl.Font = Enum.Font.GothamMedium; timeLbl.TextXAlignment = Enum.TextXAlignment.Left; timeLbl.ZIndex = 9; timeLbl.Parent = row
-		local senderLbl = UI.StyleText(Instance.new("TextLabel"), item.color or getPlayerColor(item.userId, item.sender))
-		senderLbl.Position = UDim2.fromOffset(56, 3); senderLbl.Size = UDim2.fromOffset(78, 16); senderLbl.BackgroundTransparency = 1
-		senderLbl.Text = (item.kind == "DM") and ("DM " .. item.sender) or item.sender; senderLbl.TextSize = 8; senderLbl.Font = Enum.Font.GothamBold
-		senderLbl.TextTruncate = Enum.TextTruncate.AtEnd; senderLbl.TextXAlignment = Enum.TextXAlignment.Left; senderLbl.ZIndex = 9; senderLbl.Parent = row
-		local bodyLbl = UI.StyleText(Instance.new("TextLabel"), C.WHITE)
-		bodyLbl.Position = UDim2.fromOffset(138, 3); bodyLbl.Size = UDim2.new(1, -144, 0, isExp and 46 or 16); bodyLbl.BackgroundTransparency = 1
-		bodyLbl.Text = item.text; bodyLbl.TextSize = 8; bodyLbl.Font = Enum.Font.GothamMedium; bodyLbl.TextWrapped = isExp
-		bodyLbl.TextTruncate = isExp and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd; bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
-		bodyLbl.TextYAlignment = isExp and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center; bodyLbl.ZIndex = 9; bodyLbl.Parent = row
-		local clickBtn = Instance.new("TextButton")
-		clickBtn.Size = UDim2.fromScale(1, 1); clickBtn.BackgroundTransparency = 1; clickBtn.Text = ""; clickBtn.ZIndex = 10; clickBtn.Parent = row
-		clickBtn.Activated:Connect(function() expandedChatIds[item.id] = (not isExp) or nil; refreshChatView() end)
-		totalH += rowH + 2
-	end
-	R.dmEmptyLbl.Visible = (#filtered == 0)
-	R.dmScroll.CanvasSize = (#filtered == 0) and UDim2.fromOffset(0, 36) or UDim2.fromOffset(availW, totalH)
-end
 
-local function closeInspectCard()
-	activeInspectUid = nil; combatSearchQuery = ""; R.combatSearchBox.Text = ""
-	R.inspectCard.Visible = false; R.inspectSelBadge.Visible = false
-	R.searchRow.Parent.Visible = true; R.countBar.Visible = true; R.listScroll.Visible = true
-end
-
-local function refreshInspectCard()
-	if not activeInspectUid or not R.inspectCard.Visible then return end
-	local rec = playerRecords[activeInspectUid]
-	if not rec then return end
-	for key, btn in pairs({ ALL = R.filterAllBtn, KILLS = R.filterKillsBtn, DEATHS = R.filterDeathsBtn }) do
-		local active = (logFilter == key)
-		btn.BackgroundColor3 = active and C.ORANGE or C.BLACK; btn.TextColor3 = active and C.BLACK or C.GRAY
-	end
-	local livePlr = Players:GetPlayerByUserId(rec.userId)
-	if livePlr then syncLeaderboardKillsForPlayer(livePlr) end
-	R.inspectDot.BackgroundColor3 = rec.online and C.ONLINE or (rec.preAdded and C.ORANGE or C.GRAY)
-	R.inspectNameLbl.Text = rec.displayName; R.inspectSelBadge.Visible = (selectedUids[rec.userId] == true)
-	R.inspectSubLbl.Text = rec.preAdded and string.format("PRE-ADDED  ·  #%d", rec.userId) or string.format("@%s  ·  #%d", rec.name, rec.userId)
-	if rec.preAdded then
-		R.inspectTimeLbl.Text = "WAITING FOR JOIN (SEL)"; R.kpiTotalVal.Text = "N/A"; R.kpiSessionVal.Text = "N/A"; R.kpiDeathsVal.Text = "N/A"
-	else
-		R.inspectTimeLbl.Text = string.format("IN %s  |  OUT %s  |  %s", formatClock(rec.joinedAtWall), rec.online and "-" or formatClock(rec.leftAtWall), formatDuration(getPlaySeconds(rec)))
-		R.kpiTotalVal.Text = (rec.lastKills ~= nil) and tostring(rec.lastKills) or "N/A"
-		R.kpiSessionVal.Text = tostring(rec.sessionKills or 0); R.kpiDeathsVal.Text = tostring(rec.deaths or 0)
-	end
-	for _, child in ipairs(R.combatRowsHolder:GetChildren()) do if child:IsA("Frame") then child:Destroy() end end
-	local cq = string.lower(string.match(combatSearchQuery or "", "^%s*(.-)%s*$") or "")
-	local shown = 0
-	for idx, row in ipairs(rec.combatRows) do
-		local typeMatch = (logFilter == "ALL") or (logFilter == "KILLS" and row.kind == "KILL") or (logFilter == "DEATHS" and row.kind == "DEATH")
-		local nameMatch = (cq == "") or string.find(string.lower(row.counterpart), cq, 1, true) or string.find(string.lower(row.detail), cq, 1, true)
-		if typeMatch and nameMatch then
-			shown += 1
-			local lineFrame = Instance.new("Frame")
-			lineFrame.LayoutOrder = idx; lineFrame.Size = UDim2.new(1, 0, 0, 20)
-			lineFrame.BackgroundColor3 = (shown % 2 == 1) and C.BLACK or C.PANEL; lineFrame.BorderSizePixel = 0; lineFrame.ZIndex = 14; lineFrame.Parent = R.combatRowsHolder
-			Instance.new("UICorner", lineFrame).CornerRadius = UDim.new(0, 4)
-			local tLbl = UI.StyleText(Instance.new("TextLabel"), C.GRAY)
-			tLbl.Position = UDim2.new(0, 4, 0, 0); tLbl.Size = UDim2.new(0.21, -4, 1, 0); tLbl.BackgroundTransparency = 1; tLbl.Text = row.time; tLbl.TextSize = 8; tLbl.Font = Enum.Font.GothamMedium; tLbl.TextXAlignment = Enum.TextXAlignment.Left; tLbl.ZIndex = 15; tLbl.Parent = lineFrame
-			local isKill = (row.kind == "KILL")
-			local kLbl = UI.StyleText(Instance.new("TextLabel"), isKill and C.ONLINE or C.DANGER)
-			kLbl.Position = UDim2.new(0.21, 0, 0, 0); kLbl.Size = UDim2.new(0.14, -2, 1, 0); kLbl.BackgroundTransparency = 1; kLbl.Text = isKill and "KILL" or "DIED"; kLbl.TextSize = 8; kLbl.Font = Enum.Font.GothamBold; kLbl.TextXAlignment = Enum.TextXAlignment.Left; kLbl.ZIndex = 15; kLbl.Parent = lineFrame
-			local pLbl = UI.StyleText(Instance.new("TextLabel"), C.WHITE)
-			pLbl.Position = UDim2.new(0.35, 0, 0, 0); pLbl.Size = UDim2.new(0.65, -6, 1, 0); pLbl.BackgroundTransparency = 1; pLbl.Text = row.counterpart; pLbl.TextSize = 8; pLbl.Font = Enum.Font.GothamMedium; pLbl.TextTruncate = Enum.TextTruncate.AtEnd; pLbl.TextXAlignment = Enum.TextXAlignment.Left; pLbl.ZIndex = 15; pLbl.Parent = lineFrame
-		end
-	end
-	if shown == 0 then
-		local emptyFrame = Instance.new("Frame"); emptyFrame.Size = UDim2.new(1, 0, 0, 22); emptyFrame.BackgroundTransparency = 1; emptyFrame.ZIndex = 14; emptyFrame.Parent = R.combatRowsHolder
-		local eLbl = UI.StyleText(Instance.new("TextLabel"), C.GRAY); eLbl.Size = UDim2.fromScale(1, 1); eLbl.BackgroundTransparency = 1; eLbl.Text = "NO RECORDS"; eLbl.TextSize = 9; eLbl.Font = Enum.Font.GothamBold; eLbl.ZIndex = 15; eLbl.Parent = emptyFrame
-		shown = 1
-	end
-	local rowsH = shown * 22
-	R.combatRowsHolder.Size = UDim2.new(1, -20, 0, rowsH)
-	R.inspectCard.CanvasSize = UDim2.fromOffset(0, 184 + rowsH)
-end
-
-local function rebuildPlayerList()
-	for _, child in ipairs(R.listScroll:GetChildren()) do if child:IsA("Frame") then child:Destroy() end end
-	for _, plr in ipairs(Players:GetPlayers()) do syncLeaderboardKillsForPlayer(plr) end
-	refreshCountBar()
-	local w = math.max(240, R.listScroll.AbsoluteSize.X - 18)
-	R.listGrid.CellSize = UDim2.fromOffset(math.floor((w - 6) * 0.5), 56)
-	local q = string.lower(string.match(searchQuery or "", "^%s*(.-)%s*$") or "")
-	local list = {}
-	for _, rec in pairs(playerRecords) do
-		if q == "" or string.find(string.lower(rec.displayName), q, 1, true) or string.find(string.lower(rec.name), q, 1, true) or string.find(tostring(rec.userId), q, 1, true) then
-			table.insert(list, rec)
-		end
-	end
-	table.sort(list, function(a, b)
-		if (a.online == true) ~= (b.online == true) then return a.online == true end
-		if (selectedUids[a.userId] == true) ~= (selectedUids[b.userId] == true) then return selectedUids[a.userId] == true end
-		local aK, bK = a.lastKills or -1, b.lastKills or -1
-		if aK ~= bK then return aK > bK end
-		if (a.joinOrder or 0) ~= (b.joinOrder or 0) then return (a.joinOrder or 0) > (b.joinOrder or 0) end
-		return string.lower(a.name) < string.lower(b.name)
-	end)
-	for i, rec in ipairs(list) do
-		local isSel = selectedUids[rec.userId] == true
-		local card = Instance.new("Frame"); card.LayoutOrder = i; card.BackgroundColor3 = isSel and C.PANEL or C.BLACK; card.BorderSizePixel = 0; card.ZIndex = 7; card.Parent = R.listScroll
-		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
-		UI.AddBorder(card, isSel and C.ORANGE or (rec.online and C.BORDER or Color3.fromRGB(52, 52, 58)), isSel and 0.1 or 0.45)
-		local selectBtn = Instance.new("TextButton"); selectBtn.Size = UDim2.new(1, -48, 1, 0); selectBtn.BackgroundTransparency = 1; selectBtn.Text = ""; selectBtn.ZIndex = 8; selectBtn.Parent = card
-		local av = Instance.new("ImageLabel"); av.Size = UDim2.fromOffset(42, 42); av.Position = UDim2.fromOffset(6, 7); av.BackgroundColor3 = C.BLACK; av.BorderSizePixel = 0; av.Image = thumbCache[rec.userId] or "rbxassetid://0"; av.ImageTransparency = rec.online and 0 or 0.45; av.ZIndex = 9; av.Parent = selectBtn
-		Instance.new("UICorner", av).CornerRadius = UDim.new(0, 6)
-		if not thumbCache[rec.userId] and not thumbFetching[rec.userId] then
-			thumbFetching[rec.userId] = true
-			task.spawn(function()
-				local content, isReady = "", false
-				pcall(function() content, isReady = Players:GetUserThumbnailAsync(rec.userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150) end)
-				thumbFetching[rec.userId] = nil
-				if content and content ~= "" and isReady then thumbCache[rec.userId] = content; if av and av.Parent then av.Image = content end end
-			end)
-		end
-		local dot = Instance.new("Frame"); dot.AnchorPoint = Vector2.new(1, 0.5); dot.Position = UDim2.new(1, -4, 0, 16); dot.Size = UDim2.fromOffset(7, 7); dot.BackgroundColor3 = rec.online and C.ONLINE or (rec.preAdded and C.ORANGE or C.GRAY); dot.BorderSizePixel = 0; dot.ZIndex = 10; dot.Parent = selectBtn
-		Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
-		local nameLbl = UI.StyleText(Instance.new("TextLabel"), isSel and C.ORANGE or (rec.online and C.WHITE or C.GRAY)); nameLbl.Position = UDim2.fromOffset(54, 7); nameLbl.Size = UDim2.new(1, -70, 0, 18); nameLbl.BackgroundTransparency = 1; nameLbl.Text = rec.displayName; nameLbl.TextSize = 11; nameLbl.Font = Enum.Font.GothamBold; nameLbl.TextTruncate = Enum.TextTruncate.AtEnd; nameLbl.TextXAlignment = Enum.TextXAlignment.Left; nameLbl.ZIndex = 9; nameLbl.Parent = selectBtn
-		local idLbl = UI.StyleText(Instance.new("TextLabel"), C.GRAY); idLbl.Position = UDim2.fromOffset(54, 28); idLbl.Size = UDim2.new(1, -60, 0, 16); idLbl.BackgroundTransparency = 1
-		idLbl.Text = rec.preAdded and ("PRE @" .. tostring(rec.userId)) or ((rec.lastKills ~= nil) and string.format("@%s · %dK", rec.name, rec.lastKills) or ("@" .. rec.name))
-		idLbl.TextSize = 9; idLbl.Font = Enum.Font.Gotham; idLbl.TextTruncate = Enum.TextTruncate.AtEnd; idLbl.TextXAlignment = Enum.TextXAlignment.Left; idLbl.ZIndex = 9; idLbl.Parent = selectBtn
-		local detailBtn = UI.StyleText(Instance.new("TextButton"), isSel and C.BLACK or C.WHITE); detailBtn.AnchorPoint = Vector2.new(1, 0.5); detailBtn.Position = UDim2.new(1, -5, 0.5, 0); detailBtn.Size = UDim2.fromOffset(40, 26); detailBtn.BackgroundColor3 = isSel and C.ORANGE or C.BLACK; detailBtn.Text = "Detail"; detailBtn.TextSize = 8; detailBtn.Font = Enum.Font.GothamBold; detailBtn.ZIndex = 10; detailBtn.Parent = card
-		Instance.new("UICorner", detailBtn).CornerRadius = UDim.new(0, 6); UI.AddBorder(detailBtn, isSel and C.ORANGE or C.BORDER, 0.35)
-		selectBtn.Activated:Connect(function() selectedUids[rec.userId] = (not isSel) or nil; rebuildPlayerList() end)
-		detailBtn.Activated:Connect(function()
-			activeInspectUid = rec.userId; logFilter = "ALL"; combatSearchQuery = ""; R.combatSearchBox.Text = ""
-			R.searchRow.Parent.Visible = false; R.countBar.Visible = false; R.listScroll.Visible = false
-			R.inspectCard.Visible = true; R.inspectCard.CanvasPosition = Vector2.zero
-			R.inspectThumb.Image = thumbCache[rec.userId] or "rbxassetid://0"; refreshInspectCard()
-		end)
-	end
-	R.listScroll.CanvasSize = UDim2.fromOffset(0, math.ceil(#list * 0.5) * 62 + 14)
-end
-
-local function switchMainTab(tab)
-	activeMainTab = tab
-	local isHub = (tab == "HUB")
-	R.hubFrame.Visible = isHub; R.subHeader.Visible = not isHub
-	R.playerPanel.Visible = (tab == "PLAYER"); R.setPanel.Visible = (tab == "SET"); R.chatPanel.Visible = (tab == "CHAT")
-	if isHub then closeInspectCard(); R.subTitleLbl.Text = ""; UI.SyncHubSizes()
-	elseif tab == "PLAYER" then R.subTitleLbl.Text = "PLAYER"; closeInspectCard(); rebuildPlayerList()
-	elseif tab == "SET" then R.subTitleLbl.Text = "SET"
-	elseif tab == "CHAT" then
-		R.subTitleLbl.Text = "CHAT"; hasUnreadDm = false; R.dmPopup.Visible = false
-		chatPlayerPickerOpen = false; R.chatPlayerPicker.Visible = false
-		R.dmScroll.Position = UDim2.fromOffset(0, 52); R.dmScroll.Size = UDim2.new(1, 0, 1, -52)
-		syncHubBadges(); syncGameChatFeed(); refreshChatView()
-	end
-end
-
-local function setMenuExpanded(open)
-	expanded = open
-	R.expandBtn.Text = expanded and "-" or "+"
-	R.expandBtn.BackgroundColor3 = expanded and C.BTN_HI or C.WHITE
-	R.expandBtn.TextColor3 = expanded and C.WHITE or C.BLACK
-	tweenToken += 1; local myToken = tweenToken
-	if activeTween then activeTween:Cancel(); activeTween = nil end
-	local w, targetH = L.getDockWidth(), L.getMenuHeight()
-	R.dock.Size = UDim2.fromOffset(w, L.BAR_H)
-	R.menuWindow.Position = UDim2.new(0.5, 0, 0, L.BAR_H + L.MENU_GAP)
-	R.menuGui.Enabled = true
-	if expanded then
-		R.menuWindow.Visible = true; switchMainTab("HUB")
-		activeTween = TweenService:Create(R.menuWindow, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Size = UDim2.fromOffset(w, targetH) })
-		activeTween:Play()
-	else
-		activeTween = TweenService:Create(R.menuWindow, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.In), { Size = UDim2.fromOffset(w, 0) })
-		activeTween.Completed:Connect(function(state)
-			if myToken == tweenToken and state == Enum.PlaybackState.Completed and not expanded then R.menuWindow.Visible = false end
-		end)
-		activeTween:Play()
-	end
-end
-
-local function syncAutoPickupBtn()
-	if autoPickupEnabled then R.autoPickupBtn.BackgroundColor3 = C.ORANGE; R.autoPickupBtn.TextColor3 = C.BLACK; R.autoPickupBtn.Text = "AUTO: ON"
-	else R.autoPickupBtn.BackgroundColor3 = C.BLACK; R.autoPickupBtn.TextColor3 = C.GRAY; R.autoPickupBtn.Text = "AUTO: OFF" end
-end
-
-local function getPingMs()
-	local ping = 0
-	pcall(function() local item = Stats.Network.ServerStatsItem["Data Ping"]; if item and item.GetValue then ping = math.floor(tonumber(item:GetValue()) or 0) end end)
-	if ping <= 0 then pcall(function() ping = math.floor((player:GetNetworkPing() or 0) * 1000) end) end
-	return math.max(0, ping)
-end
-
-local function refreshMetrics()
-	if isDestroyed or not R.dock.Parent then return end
-	local ok, list = pcall(function() return Players:GetPlayers() end)
-	local ping = getPingMs()
-	R.pingLbl.TextColor3 = (ping >= 200 and C.RED_PING) or (ping >= 90 and C.ORANGE) or (ping >= 75 and C.YELLOW) or C.WHITE
-	R.pingLbl.Text = string.format("%dms", ping)
-	R.countMetricLbl.TextColor3 = C.WHITE
-	R.countMetricLbl.Text = tostring((ok and type(list) == "table") and #list or 0)
-end
-
--- 이벤트 바인딩
-trackConn(R.expandBtn.Activated:Connect(function() setMenuExpanded(not expanded) end))
-trackConn(R.centerBtn.Activated:Connect(function() if activeAlert then activeAlert = nil; table.clear(alertQueue); refreshCenterAlert() end end))
-trackConn(R.hubPlayerBtn.Activated:Connect(function() switchMainTab("PLAYER") end))
-trackConn(R.hubSetBtn.Activated:Connect(function() switchMainTab("SET") end))
-trackConn(R.hubChatBtn.Activated:Connect(function() switchMainTab("CHAT") end))
-trackConn(R.backToHubBtn.Activated:Connect(function() switchMainTab("HUB") end))
-trackConn(R.inspectCloseBtn.Activated:Connect(closeInspectCard))
-
-for key, btn in pairs({ ALL = R.filterAllBtn, KILLS = R.filterKillsBtn, DEATHS = R.filterDeathsBtn }) do
-	trackConn(btn.Activated:Connect(function() logFilter = key; refreshInspectCard() end))
-end
-trackConn(R.combatSearchBox:GetPropertyChangedSignal("Text"):Connect(function() combatSearchQuery = R.combatSearchBox.Text or ""; refreshInspectCard() end))
-trackConn(R.searchBox:GetPropertyChangedSignal("Text"):Connect(function() searchQuery = R.searchBox.Text or ""; if expanded and activeMainTab == "PLAYER" then rebuildPlayerList() end end))
-trackConn(R.chatSearchBox:GetPropertyChangedSignal("Text"):Connect(function() chatSearchQuery = R.chatSearchBox.Text or ""; if expanded and activeMainTab == "CHAT" then refreshChatView() end end))
-
-trackConn(R.chatAllBtn.Activated:Connect(function() chatFilters.CHAT = false; chatFilters.DM = false; table.clear(chatPlayerFilterUids); refreshChatView() end))
-trackConn(R.chatMsgBtn.Activated:Connect(function() chatFilters.CHAT = not chatFilters.CHAT; refreshChatView() end))
-trackConn(R.chatDmBtn.Activated:Connect(function() chatFilters.DM = not chatFilters.DM; refreshChatView() end))
-trackConn(R.chatPlayerFilterBtn.Activated:Connect(function()
-	chatPlayerPickerOpen = not chatPlayerPickerOpen; R.chatPlayerPicker.Visible = chatPlayerPickerOpen
-	if chatPlayerPickerOpen then rebuildChatPlayerPicker(); R.dmScroll.Position = UDim2.fromOffset(0, 162); R.dmScroll.Size = UDim2.new(1, 0, 1, -162)
-	else R.dmScroll.Position = UDim2.fromOffset(0, 52); R.dmScroll.Size = UDim2.new(1, 0, 1, -52) end
-end))
-
-trackConn(R.preAddBtn.Activated:Connect(function()
-	if isResolvingPreAdd then return end
-	local raw = R.searchBox.Text; isResolvingPreAdd = true; R.preAddBtn.Text = "..."
-	task.spawn(function()
-		local uid, resolvedName, errReason = resolveTargetToUserId(raw)
-		isResolvingPreAdd = false
-		if not uid then
-			R.preAddBtn.BackgroundColor3 = C.DANGER; R.preAddBtn.TextColor3 = C.WHITE; R.preAddBtn.Text = errReason or "ERR"
-			R.searchBoxStroke.Color = C.RED_PING; R.searchBoxStroke.Transparency = 0.05
-			task.delay(1.4, function()
-				if not isDestroyed then R.preAddBtn.BackgroundColor3 = C.PANEL; R.preAddBtn.TextColor3 = C.ORANGE; R.preAddBtn.Text = "+ @ID"; R.searchBoxStroke.Color = C.BORDER; R.searchBoxStroke.Transparency = 0.25 end
-			end)
+		if isAnchorEnforcingNow() then
+			if (r.Position - lockedCf.Position).Magnitude > 0.05 or r.CFrame ~= lockedCf then
+				snapRootToCFrame(lockedCf)
+			end
 			return
 		end
-		preAddPlayerByUserId(uid, resolvedName); R.searchBox.Text = ""; searchQuery = ""
-		flashButton(R.preAddBtn, C.PANEL, C.ORANGE, 0.35); rebuildPlayerList()
+
+		if state.antiTeleport then
+			stepAntiTeleport(r, dt)
+		end
+
+		if state.keepPos then
+			saveTimer = saveTimer + dt
+			if saveTimer >= 0.2 then
+				saveTimer = 0
+				lastSafeCf = r.CFrame
+			end
+		end
 	end)
-end))
-
-trackConn(R.autoPickupBtn.Activated:Connect(function()
-	autoPickupEnabled = not autoPickupEnabled; syncAutoPickupBtn()
-	R.statusLbl.TextColor3 = autoPickupEnabled and C.ONLINE or C.GRAY
-	R.statusLbl.Text = autoPickupEnabled and "AUTO PICKUP: ON" or "AUTO PICKUP: OFF"
-end))
-
-trackConn(R.delSelectedBtn.Activated:Connect(function()
-	flashButton(R.delSelectedBtn, C.DARK_GRAY, C.WHITE, 0.35)
-	local tool = (player.Character and player.Character:FindFirstChildOfClass("Tool")) or (player:FindFirstChildOfClass("Backpack") and player:FindFirstChildOfClass("Backpack"):FindFirstChildOfClass("Tool"))
-	if tool then
-		local n = tool.Name; pcall(function() tool:Destroy() end)
-		R.statusLbl.TextColor3 = C.ORANGE; R.statusLbl.Text = "DELETED: " .. trimFront(n, 24)
-	else
-		R.statusLbl.TextColor3 = C.GRAY; R.statusLbl.Text = "NO SELECTED TOOL"
-	end
-end))
-
-trackConn(R.copyLoaderBtn.Activated:Connect(function()
-	flashButton(R.copyLoaderBtn, C.PANEL, C.WHITE, 0.35)
-	if copyText(LOADER_SCRIPT) then R.statusLbl.TextColor3 = C.ORANGE; R.statusLbl.Text = "COPIED LOADER"
-	else print(LOADER_SCRIPT); R.statusLbl.TextColor3 = C.GRAY; R.statusLbl.Text = "PRINTED TO CONSOLE" end
-end))
-
-trackConn(R.rejoinBtn.Activated:Connect(function()
-	R.statusLbl.TextColor3 = C.ORANGE; R.statusLbl.Text = "REJOINING SAME SERVER..."
-	local ok = pcall(function()
-		if game.JobId and game.JobId ~= "" then TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
-		else TeleportService:Teleport(game.PlaceId, player) end
-	end)
-	if not ok then R.statusLbl.TextColor3 = C.GRAY; R.statusLbl.Text = "REJOIN FAILED" end
-end))
-
-trackConn(Players.PlayerAdded:Connect(function(plr)
-	recordPlayer(plr, true, false); bindCharacterDeathTracker(plr); refreshCountBar()
-	if expanded and activeMainTab == "PLAYER" then task.defer(rebuildPlayerList) end
-	if activeInspectUid == plr.UserId then refreshInspectCard() end
-end))
-
-trackConn(Players.PlayerRemoving:Connect(function(plr)
-	recordPlayer(plr, false, false); lastAttackerByVictim[plr.UserId] = nil; lastKillCreditAt[plr.UserId] = nil
-	if charDeathConns[plr.UserId] then pcall(function() charDeathConns[plr.UserId]:Disconnect() end); charDeathConns[plr.UserId] = nil end
-	refreshCountBar()
-	if expanded and activeMainTab == "PLAYER" then task.defer(rebuildPlayerList) end
-	if activeInspectUid == plr.UserId then refreshInspectCard() end
-end))
-
-local function isPrivateChannel(msg)
-	local name = string.lower(tostring(msg and msg.TextChannel and msg.TextChannel.Name or ""))
-	return string.find(name, "whisper", 1, true) or string.find(name, "dm", 1, true) or string.find(name, "private", 1, true) or string.find(name, "rbxwhisper", 1, true)
 end
 
-local function hookTextChatMessage(msg)
-	local src = msg and msg.TextSource
-	local uid = src and tonumber(src.UserId) or 0
-	if not uid or uid <= 0 then return end
-	local plr = Players:GetPlayerByUserId(uid)
-	local sender = (plr and plr.DisplayName) or src.Name
-	if not sender or sender == "" then return end
-	pushPlayerMessage(msg.Text or "", uid, sender, (uid ~= player.UserId and isPrivateChannel(msg)) and "DM" or "CHAT")
+local function stopLoopIfIdle()
+	if state.keepPos or state.coordAnchor or state.movingToSpot or state.antiTeleport then return end
+	if hbConn then
+		pcall(function() hbConn:Disconnect() end)
+		hbConn = nil
+	end
 end
 
-local hookedChannels = {}
-local function bindTextChannel(ch)
-	if not ch or not ch:IsA("TextChannel") or hookedChannels[ch] then return end
-	hookedChannels[ch] = true
-	pcall(function() if ch.MessageReceived then trackConn(ch.MessageReceived:Connect(hookTextChatMessage)) end end)
-end
-
-pcall(function()
-	if TextChatService.MessageReceived then trackConn(TextChatService.MessageReceived:Connect(hookTextChatMessage)) end
-	if TextChatService.SendingMessage then
-		trackConn(TextChatService.SendingMessage:Connect(function(msg)
-			if msg then pushPlayerMessage(msg.Text or "", player.UserId, player.DisplayName, isPrivateChannel(msg) and "DM" or "CHAT") end
-		end))
-	end
-	local channels = TextChatService:FindFirstChild("TextChannels")
-	if channels then
-		for _, ch in ipairs(channels:GetDescendants()) do bindTextChannel(ch) end
-		trackConn(channels.DescendantAdded:Connect(bindTextChannel))
-	end
-end)
-
-pcall(function()
-	local ev = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
-	local onMsg = ev and ev:FindFirstChild("OnMessageDoneFiltering")
-	if onMsg and onMsg:IsA("RemoteEvent") then
-		trackConn(onMsg.OnClientEvent:Connect(function(data)
-			if type(data) ~= "table" then return end
-			local uid = tonumber(data.SpeakerUserId) or 0
-			if uid <= 0 then return end
-			local plr = Players:GetPlayerByUserId(uid)
-			local sender = (plr and plr.DisplayName) or tostring(data.FromSpeaker or "")
-			if sender == "" then return end
-			local ch = string.lower(tostring(data.ChannelName or data.OriginalChannel or ""))
-			pushPlayerMessage(tostring(data.Message or ""), uid, sender, (uid ~= player.UserId and (string.find(ch, "whisper", 1, true) or string.find(ch, "dm", 1, true))) and "DM" or "CHAT")
-		end))
-	end
-end)
-
-local function getPromptPosition(prompt)
-	local p = prompt.Parent
-	if not p then return nil end
-	if p:IsA("BasePart") then return p.Position end
-	if p:IsA("Attachment") then return p.WorldPosition end
-	if p:IsA("Model") and p.PrimaryPart then return p.PrimaryPart.Position end
-	return nil
-end
-
-local acc, scanAcc, inspectAcc, chatSyncAcc = 0, 0, 0, 0
-trackConn(RunService.RenderStepped:Connect(function(dt)
+local function addSpotAtCurrentPos()
 	if isDestroyed then return end
-	if activeAlert and os.clock() >= activeAlert.expiresAt then
-		if #alertQueue > 0 then local nextItem = table.remove(alertQueue, 1); nextItem.expiresAt = os.clock() + ALERT_DURATION; activeAlert = nextItem
-		else activeAlert = nil end
-		refreshCenterAlert()
+	local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+	if not r or not r.Parent then return end
+
+	nextSpotSeq = nextSpotSeq + 1
+	local idx = #spots + 1
+	spots[idx] = {
+		id = nextSpotSeq,
+		name = "Spot " .. tostring(idx),
+		cf = r.CFrame,
+		marker = nil,
+		locked = false,
+	}
+	createOrUpdateSpotMarker(idx, spots[idx])
+	state.activeSpotDisplayIndex = idx
+	spotIndexBox.Text = tostring(idx)
+	refreshVisuals()
+	if state.fullMenu then refreshSpotListUI() end
+end
+
+local function removeSpotAt(idx)
+	if not idx or not spots[idx] or spots[idx].locked then return end
+	destroySpotMarker(spots[idx])
+	table.remove(spots, idx)
+
+	if state.respawnAtSpotIndex == idx then
+		state.respawnAtSpotIndex = nil
+	elseif state.respawnAtSpotIndex and state.respawnAtSpotIndex > idx then
+		state.respawnAtSpotIndex = state.respawnAtSpotIndex - 1
 	end
-	acc += dt; if acc >= 0.4 then acc = 0; refreshMetrics() end
-	inspectAcc += dt
-	if inspectAcc >= 1.0 then
-		inspectAcc = 0
-		for _, plr in ipairs(Players:GetPlayers()) do syncLeaderboardKillsForPlayer(plr) end
-		if expanded and activeMainTab == "PLAYER" and activeInspectUid then refreshInspectCard() end
+
+	if #spots == 0 then
+		state.activeSpotDisplayIndex = 1
+		spotIndexBox.Text = "1"
+	else
+		state.activeSpotDisplayIndex = math.clamp(state.activeSpotDisplayIndex, 1, #spots)
+		spotIndexBox.Text = tostring(state.activeSpotDisplayIndex)
 	end
-	chatSyncAcc += dt; if chatSyncAcc >= 1.5 then chatSyncAcc = 0; syncGameChatFeed() end
-	scanAcc += dt
-	if scanAcc >= 0.35 and autoPickupEnabled then
-		scanAcc = 0
-		local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-		if root then
-			for _, desc in ipairs(Workspace:GetDescendants()) do
-				if desc:IsA("ProximityPrompt") and desc.Enabled then
-					local pos = getPromptPosition(desc)
-					if pos and (pos - root.Position).Magnitude <= AUTO_PICKUP_RADIUS then
-						local now = os.clock()
-						if (promptDebounce[desc] or 0) <= now then
-							promptDebounce[desc] = now + 1.5
-							pcall(function() desc:InputHoldBegin(); task.delay(0.15, function() pcall(function() desc:InputHoldEnd() end) end) end)
-						end
-					end
+	refreshAllSpotMarkers()
+	refreshVisuals()
+	if state.fullMenu then refreshSpotListUI() end
+	stopLoopIfIdle()
+end
+
+local function removeLatestOrSelectedSpot()
+	if isDestroyed or #spots == 0 then return end
+	local typedIdx = tonumber(string.match(spotIndexBox.Text or "", "%d+"))
+	if typedIdx and spots[typedIdx] and not spots[typedIdx].locked then
+		removeSpotAt(typedIdx)
+	else
+		for i = #spots, 1, -1 do
+			if not spots[i].locked then
+				removeSpotAt(i)
+				break
+			end
+		end
+	end
+end
+
+local function teleportToCFrame(targetCf, fixedKey)
+	if isDestroyed or state.coordAnchor or not targetCf then return end
+
+	local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+	local h = hum or (player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+	if not r or not r.Parent then return end
+
+	-- 텔레포트 방지 UI는 켜진 상태로 유지하고 실제 되돌림만 약 3초간 일시 억제
+	suppressAntiTeleport(ANTI_TP_SUPPRESS_SEC)
+
+	state.activeFixedMoveKey = fixedKey
+	state.movingToSpot = true
+	ensureLoop()
+	refreshVisuals()
+
+	local dist = (r.Position - targetCf.Position).Magnitude
+	if dist >= FAR_SPOT_DIST_THRESHOLD then
+		state.pendingFarTeleportCf = targetCf
+		if h then
+			pcall(function()
+				h:SetStateEnabled(Enum.HumanoidStateType.Dead, true)
+				h.Health = 0
+				h:ChangeState(Enum.HumanoidStateType.Dead)
+			end)
+		end
+	else
+		state.pendingFarTeleportCf = nil
+		snapRootToCFrame(targetCf)
+		state.movingToSpot = false
+		state.activeFixedMoveKey = nil
+		lastSafeCf = targetCf
+		refreshVisuals()
+		stopLoopIfIdle()
+	end
+end
+
+local function goToSpotIndex(idx)
+	if not idx or not spots[idx] or not spots[idx].cf then return end
+	state.activeSpotDisplayIndex = idx
+	spotIndexBox.Text = tostring(idx)
+	teleportToCFrame(spots[idx].cf, nil)
+end
+
+local function goToFixedSpot(fixedKey)
+	local fsp = findFixedSpotByKey(fixedKey)
+	if not fsp then return end
+	teleportToCFrame(fsp.cf, fixedKey)
+end
+
+local function goToSpotFromInput()
+	local idx = tonumber(string.match(spotIndexBox.Text or "", "%d+"))
+	goToSpotIndex(idx)
+end
+
+local function buildFixedSpotRow(order, fsp)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, -4, 0, 26)
+	row.BackgroundColor3 = C_CARD
+	row.BackgroundTransparency = 0.25
+	row.BorderSizePixel = 0
+	row.Active = false
+	row.Parent = spotScroll
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+	local accent = Instance.new("Frame")
+	accent.Size = UDim2.new(0, 3, 1, -8)
+	accent.Position = UDim2.fromOffset(4, 4)
+	accent.BackgroundColor3 = C_LIGHT_GRAY
+	accent.BorderSizePixel = 0
+	accent.Active = false
+	accent.Parent = row
+	Instance.new("UICorner", accent).CornerRadius = UDim.new(1, 0)
+
+	local nameLbl = cleanText(Instance.new("TextLabel"))
+	nameLbl.Size = UDim2.new(1, -88, 1, 0)
+	nameLbl.Position = UDim2.fromOffset(12, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Text = fsp.name
+	nameLbl.TextColor3 = C_TEXT
+	nameLbl.TextSize = 9
+	nameLbl.Font = FONT_BOLD
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.Active = false
+	nameLbl.Parent = row
+
+	local hereRpBtn = cleanText(Instance.new("TextButton"))
+	hereRpBtn.Size = UDim2.fromOffset(26, 18)
+	hereRpBtn.Position = UDim2.new(1, -76, 0.5, -9)
+	local isHereSelected = (state.respawnAtFixedKey == fsp.key)
+	hereRpBtn.BackgroundColor3 = isHereSelected and C_GREEN or C_PANEL
+	hereRpBtn.BorderSizePixel = 0
+	hereRpBtn.Text = "RP"
+	hereRpBtn.TextColor3 = isHereSelected and C_BLACK or C_TEXT
+	hereRpBtn.TextSize = 8
+	hereRpBtn.Font = FONT_BOLD
+	hereRpBtn.AutoButtonColor = false
+	hereRpBtn.Active = true
+	hereRpBtn.Parent = row
+	Instance.new("UICorner", hereRpBtn).CornerRadius = UDim.new(0, 5)
+
+	hereRpBtn.Activated:Connect(function()
+		if state.respawnAtFixedKey == fsp.key then
+			state.respawnAtFixedKey = nil
+		else
+			state.respawnAtFixedKey = fsp.key
+			state.respawnAtSpotIndex = nil
+		end
+		refreshAllSpotMarkers()
+		refreshVisuals()
+		refreshSpotListUI()
+	end)
+
+	local rowGoBtn = cleanText(Instance.new("TextButton"))
+	rowGoBtn.Size = UDim2.fromOffset(42, 18)
+	rowGoBtn.Position = UDim2.new(1, -46, 0.5, -9)
+	rowGoBtn.BackgroundColor3 = state.coordAnchor and C_DARK_GRAY or C_ORANGE
+	rowGoBtn.BorderSizePixel = 0
+	rowGoBtn.Text = "GO"
+	rowGoBtn.TextColor3 = state.coordAnchor and C_MUTED or C_BLACK
+	rowGoBtn.TextSize = 8
+	rowGoBtn.Font = FONT_BOLD
+	rowGoBtn.AutoButtonColor = false
+	rowGoBtn.Active = true
+	rowGoBtn.Parent = row
+	Instance.new("UICorner", rowGoBtn).CornerRadius = UDim.new(0, 5)
+
+	rowGoBtn.Activated:Connect(function()
+		goToFixedSpot(fsp.key)
+	end)
+end
+
+refreshSpotListUI = function()
+	if isDestroyed then return end
+	for _, c in ipairs(spotScroll:GetChildren()) do
+		if c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
+	end
+
+	local order = 0
+	for _, fsp in ipairs(DEFAULT_FIXED_SPOTS) do
+		order = order + 1
+		buildFixedSpotRow(order, fsp)
+	end
+
+	for idx, sp in ipairs(spots) do
+		order = order + 1
+		local row = Instance.new("Frame")
+		row.LayoutOrder = order
+		row.Size = UDim2.new(1, -4, 0, 26)
+		row.BackgroundColor3 = C_CARD
+		row.BorderSizePixel = 0
+		row.Active = false
+		row.Parent = spotScroll
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+		local numLbl = cleanText(Instance.new("TextLabel"))
+		numLbl.Size = UDim2.fromOffset(20, 18)
+		numLbl.Position = UDim2.fromOffset(4, 4)
+		numLbl.BackgroundColor3 = C_PANEL
+		numLbl.BorderSizePixel = 0
+		numLbl.Text = tostring(idx)
+		numLbl.TextColor3 = C_ORANGE
+		numLbl.TextSize = 8
+		numLbl.Font = FONT_BOLD
+		numLbl.Active = false
+		numLbl.Parent = row
+		Instance.new("UICorner", numLbl).CornerRadius = UDim.new(0, 5)
+
+		local nameBox = cleanText(Instance.new("TextBox"))
+		nameBox.Size = UDim2.new(1, -106, 0, 18)
+		nameBox.Position = UDim2.fromOffset(28, 4)
+		nameBox.BackgroundColor3 = C_BLACK
+		nameBox.BorderSizePixel = 0
+		nameBox.Text = sp.name
+		nameBox.PlaceholderText = "NAME"
+		nameBox.PlaceholderColor3 = C_MUTED
+		nameBox.TextColor3 = C_TEXT
+		nameBox.TextSize = 8
+		nameBox.Font = FONT_MED
+		nameBox.ClearTextOnFocus = false
+		nameBox.Active = true
+		nameBox.Parent = row
+		Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 5)
+
+		nameBox.FocusLost:Connect(function()
+			local trimmed = string.match(nameBox.Text or "", "^%s*(.-)%s*$") or ""
+			if trimmed == "" then
+				trimmed = "Spot " .. tostring(idx)
+			end
+			sp.name = trimmed
+			nameBox.Text = trimmed
+			createOrUpdateSpotMarker(idx, sp)
+			refreshVisuals()
+		end)
+
+		local hereRpBtn = cleanText(Instance.new("TextButton"))
+		hereRpBtn.Size = UDim2.fromOffset(24, 18)
+		hereRpBtn.Position = UDim2.new(1, -76, 0.5, -9)
+		local isHereSelected = (state.respawnAtSpotIndex == idx)
+		hereRpBtn.BackgroundColor3 = isHereSelected and C_GREEN or C_PANEL
+		hereRpBtn.BorderSizePixel = 0
+		hereRpBtn.Text = "RP"
+		hereRpBtn.TextColor3 = isHereSelected and C_BLACK or C_TEXT
+		hereRpBtn.TextSize = 8
+		hereRpBtn.Font = FONT_BOLD
+		hereRpBtn.AutoButtonColor = false
+		hereRpBtn.Active = true
+		hereRpBtn.Parent = row
+		Instance.new("UICorner", hereRpBtn).CornerRadius = UDim.new(0, 5)
+
+		hereRpBtn.Activated:Connect(function()
+			if state.respawnAtSpotIndex == idx then
+				state.respawnAtSpotIndex = nil
+			else
+				state.respawnAtSpotIndex = idx
+				state.respawnAtFixedKey = nil
+			end
+			refreshAllSpotMarkers()
+			refreshVisuals()
+			refreshSpotListUI()
+		end)
+
+		local rowGoBtn = cleanText(Instance.new("TextButton"))
+		rowGoBtn.Size = UDim2.fromOffset(28, 18)
+		rowGoBtn.Position = UDim2.new(1, -49, 0.5, -9)
+		rowGoBtn.BackgroundColor3 = state.coordAnchor and C_DARK_GRAY or C_ORANGE
+		rowGoBtn.BorderSizePixel = 0
+		rowGoBtn.Text = "GO"
+		rowGoBtn.TextColor3 = state.coordAnchor and C_MUTED or C_BLACK
+		rowGoBtn.TextSize = 8
+		rowGoBtn.Font = FONT_BOLD
+		rowGoBtn.AutoButtonColor = false
+		rowGoBtn.Active = true
+		rowGoBtn.Parent = row
+		Instance.new("UICorner", rowGoBtn).CornerRadius = UDim.new(0, 5)
+
+		rowGoBtn.Activated:Connect(function()
+			goToSpotIndex(idx)
+		end)
+
+		local delBtn = cleanText(Instance.new("TextButton"))
+		delBtn.Size = UDim2.fromOffset(18, 18)
+		delBtn.Position = UDim2.new(1, -19, 0.5, -9)
+		delBtn.BackgroundColor3 = C_RED_BTN
+		delBtn.BorderSizePixel = 0
+		delBtn.Text = "×"
+		delBtn.TextColor3 = C_TEXT
+		delBtn.TextSize = 9
+		delBtn.Font = FONT_BOLD
+		delBtn.AutoButtonColor = false
+		delBtn.Active = true
+		delBtn.Parent = row
+		Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
+
+		delBtn.Activated:Connect(function()
+			removeSpotAt(idx)
+		end)
+	end
+end
+
+refreshVisuals = function()
+	if isDestroyed then return end
+
+	rotLockBtn.BackgroundColor3 = state.lockLandscape and C_ORANGE or C_DARK_GRAY
+	rotLockBtn.TextColor3 = state.lockLandscape and C_BLACK or C_TEXT
+
+	antiTpBtn.BackgroundColor3 = state.antiTeleport and C_ORANGE or C_DARK_GRAY
+	antiTpBtn.TextColor3 = state.antiTeleport and C_BLACK or C_TEXT
+
+	caBtn.Text = "PIN"
+	caBtn.BackgroundColor3 = state.coordAnchor and C_ORANGE or C_DARK_GRAY
+	caBtn.TextColor3 = state.coordAnchor and C_BLACK or C_TEXT
+
+	local effectiveKeepPos = state.keepPos and (not state.movingToSpot)
+	rpBtn.BackgroundColor3 = effectiveKeepPos and C_ORANGE or C_DARK_GRAY
+	rpBtn.TextColor3 = effectiveKeepPos and C_BLACK or C_TEXT
+
+	local typedIdx = tonumber(string.match(spotIndexBox.Text or "", "%d+"))
+	local canGo = (not state.coordAnchor) and (typedIdx ~= nil) and (spots[typedIdx] ~= nil)
+	goSpotBtn.BackgroundColor3 = canGo and C_ORANGE or C_DARK_GRAY
+	goSpotBtn.TextColor3 = canGo and C_BLACK or C_MUTED
+
+	pinMenuBtn.BackgroundColor3 = state.menuLocked and C_ORANGE or C_CARD
+	pinMenuBtn.TextColor3 = state.menuLocked and C_BLACK or C_TEXT
+	pinMenuBtn.Text = state.menuLocked and "PIN:ON" or "PIN:OFF"
+
+	refreshCoordDisplay()
+end
+
+resetAllSettings = function()
+	if isDestroyed then return end
+	state.keepPos = false
+	state.coordAnchor = false
+	state.lockLandscape = true
+	state.antiTeleport = true
+	state.movingToSpot = false
+	state.activeFixedMoveKey = nil
+	state.pendingFarTeleportCf = nil
+	state.respawnAtSpotIndex = nil
+	state.respawnAtFixedKey = nil
+	state.activeSpotDisplayIndex = 1
+	lastSafeCf = nil
+	lockedCf = nil
+	lastValidCf = nil
+	antiTpSuppressUntil = 0
+	anchorGraceUntil = 0
+	applyScreenRotationLock()
+	clearAllSpotMarkers()
+	table.clear(spots)
+	nextSpotSeq = 0
+	spotIndexBox.Text = "1"
+	local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+	if r then lastValidCf = r.CFrame end
+	refreshVisuals()
+	refreshSpotListUI()
+	ensureLoop()
+end
+
+cleanup = function()
+	if isDestroyed then return end
+	isDestroyed = true
+	state.keepPos = false
+	state.coordAnchor = false
+	state.lockLandscape = false
+	state.antiTeleport = false
+	state.menuLocked = false
+	state.movingToSpot = false
+	state.activeFixedMoveKey = nil
+	state.pendingFarTeleportCf = nil
+	state.respawnAtSpotIndex = nil
+	state.respawnAtFixedKey = nil
+	restoreScreenRotationLock()
+	clearAllSpotMarkers()
+	table.clear(spots)
+	pcall(function() spotMarkerFolder:Destroy() end)
+	if hbConn then
+		pcall(function() hbConn:Disconnect() end)
+		hbConn = nil
+	end
+	for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end
+	table.clear(charConns)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	pcall(function() gui:Destroy() end)
+end
+
+track(rotLockBtn.Activated:Connect(function()
+	state.lockLandscape = not state.lockLandscape
+	applyScreenRotationLock()
+	refreshVisuals()
+end))
+
+track(antiTpBtn.Activated:Connect(function()
+	state.antiTeleport = not state.antiTeleport
+	if state.antiTeleport then
+		local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+		lastValidCf = r and r.CFrame or nil
+		antiTpSuppressUntil = 0
+		ensureLoop()
+	else
+		lastValidCf = nil
+		stopLoopIfIdle()
+	end
+	refreshVisuals()
+end))
+
+track(openFullMenuBtn.Activated:Connect(function()
+	setFullMenuMode(not state.fullMenu)
+end))
+
+track(menuAddSpotBtn.Activated:Connect(addSpotAtCurrentPos))
+track(menuDelSpotBtn.Activated:Connect(removeLatestOrSelectedSpot))
+
+track(backToCompactBtn.Activated:Connect(function()
+	setFullMenuMode(false)
+end))
+
+track(xMicroBtn.Activated:Connect(function()
+	setMicroMode(true)
+end))
+
+do
+	local downTime = 0
+	local downPos = Vector3.zero
+	local trackingTap = false
+
+	track(microBtn.InputBegan:Connect(function(inp)
+		if isDestroyed then return end
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			trackingTap = true
+			microDidDrag = false
+			downTime = os.clock()
+			downPos = inp.Position
+		end
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(inp)
+		if not trackingTap then return end
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseMovement then
+			if (inp.Position - downPos).Magnitude > 5 then
+				microDidDrag = true
+			end
+		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(inp)
+		if not trackingTap then return end
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			trackingTap = false
+			local now = os.clock()
+			if microDidDrag or (now - downTime) > 0.6 then
+				lastMicroTapTime = 0
+				return
+			end
+
+			if lastMicroTapTime > 0 and (now - lastMicroTapTime) <= MICRO_DOUBLE_TAP_SEC then
+				lastMicroTapTime = 0
+				setMicroMode(false)
+			else
+				lastMicroTapTime = now
+			end
+		end
+	end))
+end
+
+track(caBtn.Activated:Connect(function()
+	state.coordAnchor = not state.coordAnchor
+	if state.coordAnchor then
+		state.movingToSpot = false
+		state.activeFixedMoveKey = nil
+		state.pendingFarTeleportCf = nil
+		local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+		lockedCf = r and r.CFrame or nil
+		anchorGraceUntil = 0
+		ensureLoop()
+	else
+		lockedCf = nil
+		stopLoopIfIdle()
+	end
+	refreshVisuals()
+	if state.fullMenu then refreshSpotListUI() end
+end))
+
+track(rpBtn.Activated:Connect(function()
+	state.keepPos = not state.keepPos
+	if state.keepPos then
+		local r = root or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+		if r then lastSafeCf = r.CFrame end
+		ensureLoop()
+	else
+		stopLoopIfIdle()
+	end
+	refreshVisuals()
+end))
+
+track(addSpotBtn.Activated:Connect(addSpotAtCurrentPos))
+track(delSpotBtn.Activated:Connect(removeLatestOrSelectedSpot))
+track(goSpotBtn.Activated:Connect(goToSpotFromInput))
+
+track(spotIndexBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshVisuals()
+end))
+
+track(pinMenuBtn.Activated:Connect(function()
+	setMenuLocked(not state.menuLocked)
+end))
+
+track(resetBtn.Activated:Connect(resetAllSettings))
+track(offBtn.Activated:Connect(cleanup))
+
+local function bindDrag(targets, targetFrame, fallbackSize, isMicroTarget)
+	local tracking = false
+	local dragging = false
+	local activeInput = nil
+	local startInputPos = Vector3.zero
+	local startFramePos = UDim2.new()
+
+	for _, target in ipairs(targets) do
+		track(target.InputBegan:Connect(function(inp)
+			if isDestroyed or state.menuLocked or tracking then return end
+			if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+				tracking = true
+				dragging = false
+				activeInput = inp
+				startInputPos = inp.Position
+				startFramePos = targetFrame.Position
+			end
+		end))
+	end
+
+	track(UserInputService.InputChanged:Connect(function(inp)
+		if isDestroyed or state.menuLocked or not tracking or inp ~= activeInput then return end
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = inp.Position - startInputPos
+			if not dragging and delta.Magnitude > 5 then
+				dragging = true
+			end
+			if dragging then
+				targetFrame.Position = UDim2.new(
+					startFramePos.X.Scale,
+					startFramePos.X.Offset + delta.X,
+					startFramePos.Y.Scale,
+					startFramePos.Y.Offset + delta.Y
+				)
+				clampFrameToScreen(targetFrame, fallbackSize)
+				if isMicroTarget then
+					microPos = targetFrame.Position
+				else
+					menuPos = targetFrame.Position
 				end
 			end
 		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(inp)
+		if inp == activeInput then
+			tracking = false
+			dragging = false
+			activeInput = nil
+		end
+	end))
+end
+
+bindDrag({ microFrame, microBtn, microInnerRing, microCenterCut }, microFrame, MICRO_SIZE, true)
+bindDrag({
+	mainFrame, compactGrid, topRow, caRpRow, spotActionRow, coordInfoBar, coordInfoLbl,
+	fullMenuFrame, fullHeader, versionLabel, spotListSec, bottomRow,
+}, mainFrame, UDim2.fromOffset(FULL_MENU_W, FULL_MENU_H), false)
+
+local function bindCharacter(c)
+	if isDestroyed then return end
+	for _, x in ipairs(charConns) do pcall(function() x:Disconnect() end) end
+	table.clear(charConns)
+	char = c
+	hum = c:WaitForChild("Humanoid", 10)
+	root = c:WaitForChild("HumanoidRootPart", 10)
+	lastValidCf = nil
+	suppressAntiTeleport(ANTI_TP_SUPPRESS_SEC)
+	refreshCoordDisplay()
+	if not hum or not root then return end
+
+	if state.respawnAtFixedKey then
+		local fsp = findFixedSpotByKey(state.respawnAtFixedKey)
+		if fsp and fsp.cf then
+			local targetCf = fsp.cf
+			task.defer(function()
+				if not isDestroyed and state.respawnAtFixedKey ~= nil then
+					snapRootToCFrame(targetCf)
+					refreshCoordDisplay()
+				end
+			end)
+			ensureLoop()
+			return
+		end
+	end
+
+	if state.respawnAtSpotIndex ~= nil and spots[state.respawnAtSpotIndex] and spots[state.respawnAtSpotIndex].cf then
+		local targetCf = spots[state.respawnAtSpotIndex].cf
+		task.defer(function()
+			if not isDestroyed and state.respawnAtSpotIndex ~= nil then
+				snapRootToCFrame(targetCf)
+				refreshCoordDisplay()
+			end
+		end)
+		ensureLoop()
+		return
+	end
+
+	if state.movingToSpot and state.pendingFarTeleportCf then
+		local farCf = state.pendingFarTeleportCf
+		state.pendingFarTeleportCf = nil
+		task.defer(function()
+			if not isDestroyed and state.movingToSpot then
+				snapRootToCFrame(farCf)
+				state.movingToSpot = false
+				state.activeFixedMoveKey = nil
+				lastSafeCf = farCf
+				refreshVisuals()
+				stopLoopIfIdle()
+			end
+		end)
+		ensureLoop()
+		return
+	end
+
+	if state.coordAnchor then
+		lockedCf = root.CFrame
+		lastValidCf = root.CFrame
+		anchorGraceUntil = os.clock() + ANCHOR_RESPAWN_GRACE_SEC
+		ensureLoop()
+		return
+	end
+
+	if state.keepPos and not state.movingToSpot and lastSafeCf then
+		local safeCf = lastSafeCf
+		task.defer(function()
+			if not isDestroyed and state.keepPos and not state.movingToSpot and safeCf then
+				snapRootToCFrame(safeCf)
+				refreshCoordDisplay()
+			end
+		end)
+		ensureLoop()
+		return
+	end
+
+	lastValidCf = root.CFrame
+	if state.antiTeleport then ensureLoop() end
+end
+
+track(RunService.Heartbeat:Connect(function(dt)
+	if isDestroyed then return end
+	coordTimer = coordTimer + dt
+	if coordTimer >= 0.15 then
+		coordTimer = 0
+		if not state.micro and not state.fullMenu then
+			refreshCoordDisplay()
+		end
 	end
 end))
 
-G.ValentineLogic = {
-	Version = "1.0-Logic",
-	Destroy = function()
-		isDestroyed = true
-		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-		table.clear(conns)
-		for _, c in pairs(charDeathConns) do pcall(function() c:Disconnect() end) end
-		table.clear(charDeathConns)
-		G.ValentineLogic = nil
-	end,
-}
+if player.Character then task.spawn(bindCharacter, player.Character) end
+track(player.CharacterAdded:Connect(function(c)
+	task.spawn(bindCharacter, c)
+end))
 
-syncGameChatFeed(); syncHubBadges(); syncAutoPickupBtn(); refreshCountBar(); refreshMetrics(); refreshCenterAlert()
+track(player.AncestryChanged:Connect(function(_, parent)
+	if not parent then cleanup() end
+end))
+
+applyScreenRotationLock()
+applyViewMode()
+refreshVisuals()
+if state.antiTeleport then ensureLoop() end
